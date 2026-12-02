@@ -33,7 +33,9 @@ for (const mode of ['epipe', 'callback', 'throw', 'throw-immediate-close', 'norm
     child.stdin = new EventEmitter()
     let writeDone: (error?: Error | null) => void = () => assert.fail('missing write callback')
     child.stdin.end = (prompt: string, callback: typeof writeDone) => {
-      assert.equal(prompt, secret)
+      // ATL-97 prepends the Atlas preamble, so the delivered prompt ends with
+      // (rather than equals) the task prompt.
+      assert.ok(prompt.endsWith(secret))
       writeDone = callback
       if (mode.startsWith('throw')) throw failure
     }

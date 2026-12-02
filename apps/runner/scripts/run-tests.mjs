@@ -18,9 +18,19 @@ try {
   const files = (await collect(join(root, 'src'))).sort()
   if (files.length === 0) throw new Error('No .test.ts files discovered under src')
 
+  // Run the suite hermetically: Atlas (ATL-97) is disabled so no test reaches the
+  // real Brain MCP entrypoint or gateway. The Atlas wiring is covered directly in
+  // agent/atlas.test.ts, provider-command.test.ts, and the runner capture test,
+  // all of which supply their own in-memory config and fakes.
   const child = spawn(process.execPath, ['--import', 'tsx', '--test', ...files], {
     cwd: root,
     stdio: 'inherit',
+    env: {
+      ...process.env,
+      BRAIN_MCP_ENABLED: '0',
+      BRAIN_GATEWAY_URL: '',
+      BRAIN_API_KEY: '',
+    },
   })
   const forward = signal => child.kill(signal)
   const onInterrupt = () => forward('SIGINT')

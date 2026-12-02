@@ -16,6 +16,7 @@ import { gitPull, gitCommit } from './git.js'
 import { providerCommand, executionIdentity, checkCodexLogin } from './provider.js'
 import { exitReason } from './exit-reason.js'
 import { providerDetached, hasProcessGroup, signalProvider } from './process-group.js'
+import { prepareAtlasLaunch, buildAgentPrompt, extractPrUrls, recordTaskNode, type AtlasConfig } from './atlas.js'
 
 // Bounds are UTF-16 code units, matching JavaScript string length.
 const MAX_PENDING_OUTPUT = 16 * 1024
@@ -64,12 +65,23 @@ export function countActiveProcs(): number {
 }
 
 // Runtime injection keeps lifecycle tests independent of real agent processes.
-const runtime = { spawn, executionIdentity, gitPull, gitCommit, setTimeout, clearTimeout, checkCodexLogin }
+// recordTaskNode is injected so unit tests never reach the Brain gateway or
+// write to the task log after the test closes the database; production callers
+// omit `deps` and get the real capture via this default.
+const runtime = { spawn, executionIdentity, gitPull, gitCommit, setTimeout, clearTimeout, checkCodexLogin, recordTaskNode }
 export async function runTask(
   task: AgentTask, emitter: EventEmitter,
-  deps: Omit<typeof runtime, 'checkCodexLogin'> & { checkCodexLogin?: typeof checkCodexLogin; signalProvider?: typeof signalProvider } = runtime,
+  deps: Omit<typeof runtime, 'checkCodexLogin' | 'recordTaskNode'> & {
+    checkCodexLogin?: typeof checkCodexLogin
+    signalProvider?: typeof signalProvider
+    recordTaskNode?: typeof recordTaskNode
+    atlas?: AtlasConfig
+  } = runtime,
 ): Promise<void> {
   const provider = task.provider ?? 'claude'
+  // The Atlas config is injectable so runner tests can exercise the enabled path
+  // without the global config singleton; production omits it and uses config.atlas.
+  const atlasCfg = deps.atlas ?? config.atlas
   let identity: ReturnType<typeof executionIdentity>
   let setupOperation = 'runner identity'
   try {
@@ -130,12 +142,26 @@ export async function runTask(
   appendLog(task.id, startMsg)
   emitter.emit('event', makeEvent('log', startMsg))
 
+  // Every Forge agent is an Atlas agent (ATL-97): wire the Brain MCP server and
+  // prepend the Atlas preamble. A wiring failure must never fail the task — the
+  // agent then runs without Brain tools and the log says why.
+  const atlasLaunch = prepareAtlasLaunch(provider, atlasCfg)
+  if (atlasLaunch.unavailableReason) {
+    const msg = `[forge] Brain tools unavailable: ${atlasLaunch.unavailableReason}\n`
+    appendLog(task.id, msg)
+    emitter.emit('event', makeEvent('log', msg))
+  }
+  const agentPrompt = buildAgentPrompt(atlasCfg, task.prompt)
+
   let proc: ChildProcessWithoutNullStreams
   try {
-    const command = providerCommand(provider, task.model)
+    const command = providerCommand(provider, task.model, {
+      claudeArgs: atlasLaunch.claudeArgs,
+      codexArgs: atlasLaunch.codexArgs,
+    })
     proc = deps.spawn(
       command.command,
-      provider === 'claude' ? [...command.args, task.prompt] : command.args,
+      provider === 'claude' ? [...command.args, agentPrompt] : command.args,
       {
         cwd: task.repo,
         ...identity,
@@ -143,6 +169,7 @@ export async function runTask(
       }
     )
   } catch (err) {
+    atlasLaunch.cleanup()
     // Spawn errors can include arguments (including the prompt). Persist only
     // known codes and static guidance, never the raw message or thrown value.
     const message = `[forge] failed to launch ${provider}: ${launchFailureDetail(err)}`
@@ -172,6 +199,16 @@ export async function runTask(
   let buffer = ''
   let flushTimer: ReturnType<typeof setInterval> | null = null
 
+  // Scan streamed output for PR URLs so the end-of-task Brain node can point the
+  // next session at them. A short tail carries matches across chunk boundaries.
+  const prUrls = new Set<string>()
+  let prTail = ''
+  function scanForPrUrls(text: string) {
+    for (const url of extractPrUrls(prTail + text)) prUrls.add(url)
+    const combined = prTail + text
+    prTail = combined.slice(-256)
+  }
+
   function flush() {
     if (!buffer) return
     const chunk = buffer
@@ -181,6 +218,7 @@ export async function runTask(
   }
 
   function appendOutput(text: string) {
+    scanForPrUrls(text)
     let offset = 0
     while (offset < text.length) {
       let end = Math.min(text.length, offset + MAX_PENDING_OUTPUT - buffer.length)
@@ -262,6 +300,7 @@ export async function runTask(
   function finish(code: number | null, signal: NodeJS.Signals | null) {
     if (settled) return
     settled = true
+    let finalStatus: 'completed' | 'failed' = 'failed'
     if (timeoutTimer) deps.clearTimeout(timeoutTimer)
     if (killTimer) deps.clearTimeout(killTimer)
     appendOutput(stdoutDecoder.end())
@@ -303,6 +342,7 @@ export async function runTask(
       }
 
       if (!commitFailed) {
+        finalStatus = 'completed'
         updateTaskStatus(task.id, 'completed')
         emitter.emit('event', makeEvent('complete', 'Task completed successfully'))
       }
@@ -319,6 +359,26 @@ export async function runTask(
       emitter.emit('event', makeEvent('error', errMsg))
     }
 
+    // Record a Brain node summarising the task so the next session can find it
+    // (ATL-97). Fire-and-forget: a capture failure never changes the outcome.
+    // Gated on the Atlas flag so a disabled runner skips it entirely, and on the
+    // injected dependency so tests never touch the network or the closed DB.
+    atlasLaunch.cleanup()
+    if (atlasCfg.enabled && deps.recordTaskNode) {
+      void deps.recordTaskNode(atlasCfg, {
+        taskId: task.id,
+        repo: task.repo,
+        branch: task.branch,
+        provider,
+        status: finalStatus,
+        prUrls: [...prUrls],
+      }).then((result) => {
+        const line = result.ok
+          ? `[forge] Brain capture recorded${result.id ? ` (${result.id})` : ''}\n`
+          : `[forge] Brain capture skipped: ${result.reason}\n`
+        appendLog(task.id, line)
+      })
+    }
 
     emitter.emit('done')
     removeEmitter(task.id)
@@ -339,7 +399,7 @@ export async function runTask(
   proc.stdin.on('error', promptDeliveryFailed)
   try {
     if (provider === 'codex') {
-      proc.stdin.end(task.prompt, (error?: Error | null) => {
+      proc.stdin.end(agentPrompt, (error?: Error | null) => {
         if (error) promptDeliveryFailed()
       })
     } else {

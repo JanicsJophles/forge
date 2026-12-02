@@ -2,6 +2,7 @@ import 'dotenv/config'
 import path from 'node:path'
 import { realpathSync, statSync } from 'node:fs'
 import { retentionDaysFromEnv } from './db/retention.js'
+import { atlasConfigFromEnv } from './agent/atlas.js'
 
 function positiveIntegerEnv(name: string, fallback: number, maximum = Number.MAX_SAFE_INTEGER): number {
   const raw = process.env[name]
@@ -64,6 +65,10 @@ export const config = {
   // Non-root user to run claude as (required: --dangerously-skip-permissions is blocked for root)
   claudeRunUser: process.env.CLAUDE_RUN_USER ?? 'forge',
   codexRunUser: process.env.CODEX_RUN_USER ?? 'forge',
+  // Atlas agent context (ATL-97): every task gets Brain/forge MCP tools, the
+  // standard preamble, and an end-of-task Brain capture. Feature-flagged via
+  // BRAIN_MCP_ENABLED; a failure to wire it up never fails the task itself.
+  atlas: atlasConfigFromEnv(),
 } as const
 
 // Surface misconfiguration early: a typo in ALLOWED_REPO_PATHS otherwise only

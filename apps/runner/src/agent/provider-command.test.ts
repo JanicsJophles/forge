@@ -34,3 +34,27 @@ test('providerCommand keeps the model as a single separate argv token', () => {
   assert.ok(args.includes('claude-opus-4.6'))
   assert.equal(args[args.indexOf('--model') + 1], 'claude-opus-4.6')
 })
+
+test('providerCommand injects Atlas args before the prompt flag for claude', () => {
+  const { args } = providerCommand('claude', undefined, {
+    claudeArgs: ['--mcp-config', '/tmp/forge-atlas/mcp.json'],
+  })
+  // Atlas flags must precede `-p` so they are never swallowed as the prompt.
+  assert.deepEqual(args, [
+    '--dangerously-skip-permissions',
+    '--mcp-config',
+    '/tmp/forge-atlas/mcp.json',
+    '-p',
+  ])
+})
+
+test('providerCommand injects Atlas overrides for codex before the stdin token', () => {
+  const { args } = providerCommand('codex', undefined, {
+    codexArgs: ['-c', 'mcp_servers.brain.command="/bin/node"'],
+  })
+  assert.deepEqual(args, [
+    'exec', '--sandbox', 'workspace-write',
+    '-c', 'mcp_servers.brain.command="/bin/node"',
+    '-',
+  ])
+})

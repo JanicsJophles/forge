@@ -2,18 +2,41 @@ import { execFileSync, spawn } from 'node:child_process'
 import { userInfo } from 'node:os'
 import type { AgentProvider } from '@forge/shared'
 
-export function providerCommand(provider: AgentProvider, model?: string): { command: string; args: string[] } {
+// Optional Atlas (ATL-97) argv injected per provider: claude receives a
+// `--mcp-config <file>` pair, codex receives `-c mcp_servers...` overrides.
+// Tokens are already shell-safe argv entries and never carry a secret.
+export interface AtlasArgs {
+  claudeArgs?: string[]
+  codexArgs?: string[]
+}
+
+export function providerCommand(
+  provider: AgentProvider,
+  model?: string,
+  atlas: AtlasArgs = {},
+): { command: string; args: string[] } {
   switch (provider) {
     // The model flag is a separate argv token (never a shell string) and only
     // appears when a model is supplied; omitting it preserves the default args.
+    // Atlas MCP flags precede `-p` so they are never swallowed as the prompt.
     case 'claude': return {
       command: 'claude',
-      args: ['--dangerously-skip-permissions', ...(model ? ['--model', model] : []), '-p'],
+      args: [
+        '--dangerously-skip-permissions',
+        ...(atlas.claudeArgs ?? []),
+        ...(model ? ['--model', model] : []),
+        '-p',
+      ],
     }
     // Stdin keeps user prompts out of argv; workspace-write preserves the sandbox.
     case 'codex': return {
       command: 'codex',
-      args: ['exec', '--sandbox', 'workspace-write', ...(model ? ['-m', model] : []), '-'],
+      args: [
+        'exec', '--sandbox', 'workspace-write',
+        ...(atlas.codexArgs ?? []),
+        ...(model ? ['-m', model] : []),
+        '-',
+      ],
     }
     default: throw new Error('Unsupported agent provider')
   }
