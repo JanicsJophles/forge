@@ -12,6 +12,10 @@ export interface AgentTask {
   completedAt?: string
   errorMessage?: string
   commitSha?: string
+  // Per-task watchdog overrides in minutes (0 turns a check off). Not persisted — they only govern the live run.
+  timeoutMinutes?: number
+  stallMinutes?: number
+  exitGraceMinutes?: number
 }
 
 export interface TaskEvent {
@@ -25,4 +29,8 @@ export interface RunRequest {
   branch?: string
   prompt: string
   autoCommit?: boolean
+  // Optional per-task watchdog overrides, in minutes (0 disables that check).
+  timeoutMinutes?: number
+  stallMinutes?: number
+  exitGraceMinutes?: number
 }

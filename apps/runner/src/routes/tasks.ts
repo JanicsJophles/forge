@@ -12,6 +12,7 @@ import {
 import { createEmitter, getEmitter } from '../agent/stream.js'
 import { runTask, killTask } from '../agent/runner.js'
 import { getCurrentBranch } from '../agent/git.js'
+import { invalidWatchdogOverride } from '../agent/watchdog.js'
 
 export const tasksRouter = Router()
 
@@ -34,6 +35,14 @@ tasksRouter.post('/', (req: Request, res: Response) => {
     return
   }
 
+  for (const field of ['timeoutMinutes', 'stallMinutes', 'exitGraceMinutes'] as const) {
+    const err = invalidWatchdogOverride(field, body[field])
+    if (err) {
+      res.status(400).json({ error: err })
+      return
+    }
+  }
+
   let branch: string
   try {
     branch = body.branch ?? getCurrentBranch(body.repo)
@@ -50,6 +59,9 @@ tasksRouter.post('/', (req: Request, res: Response) => {
     status: 'queued',
     log: '',
     createdAt: new Date().toISOString(),
+    timeoutMinutes: body.timeoutMinutes,
+    stallMinutes: body.stallMinutes,
+    exitGraceMinutes: body.exitGraceMinutes,
   }
 
   insertTask(task)
