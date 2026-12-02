@@ -13,14 +13,18 @@ import { gitPull, gitCommit } from './git.js'
 import { providerCommand, executionIdentity, checkCodexLogin } from './provider.js'
 import { ClaudeStreamParser, type ClaudeOutcome } from './claude-stream.js'
 import { createWorkspace, finishWorkspace, workspaceLayout, type RunnerTask } from './workspace.js'
+import { StallWatchdog, watchdogLimits, watchdogIntervalMs, type StallVerdict } from './watchdog.js'
+import { killTree, processTree, pidsWithCwdIn, survivors, type Proc } from './proctree.js'
 
 // Active process handles keyed by taskId for SIGTERM support
 const activeProcs = new Map<string, ReturnType<typeof spawn>>()
+const KILL_ESCALATION_MS = Number(process.env.FORGE_KILL_GRACE_MS) || 15_000
 
 export function killTask(taskId: string): boolean {
   const proc = activeProcs.get(taskId)
   if (!proc) return false
-  proc.kill('SIGTERM')
+  // Every descendant and the groups they lead: Bash tool shells and browsers run in groups of their own.
+  void killTree(proc.pid, KILL_ESCALATION_MS)
   return true
 }
 
@@ -115,6 +119,8 @@ export async function runTask(task: RunnerTask, emitter: EventEmitter): Promise<
     {
       cwd: task.repo,
       ...identity,
+      // Own process group, so the agent never shares the runner's group when its tree is signalled.
+      detached: true,
     }
   )
 
@@ -145,14 +151,49 @@ export async function runTask(task: RunnerTask, emitter: EventEmitter): Promise<
 
   flushTimer = setInterval(flush, 500)
 
+  // A task that stops producing output, or finishes but never exits, is killed and reported instead of
+  // sitting in `running` forever.
+  const limits = watchdogLimits({ stallMinutes: task.stallMinutes, exitGraceMinutes: task.exitGraceMinutes })
+  const watchdog = new StallWatchdog(limits)
+  let verdict: StallVerdict | null = null
+  // Everything the agent has started, refreshed each tick: a shell orphaned when its parent exits is reparented
+  // away from the agent's tree but still has to die with the task.
+  let seen: Proc[] = []
+  const watchdogTimer = setInterval(() => {
+    if (proc.pid) seen = [...survivors(seen), ...processTree(proc.pid).filter(p => p.pid !== proc.pid)]
+    if (verdict) return
+    verdict = watchdog.check()
+    if (!verdict) return
+    buffer += `[forge] watchdog: ${verdict.message}; killing the agent's process tree\n`
+    flush()
+    void killTree(proc.pid, KILL_ESCALATION_MS, seen)
+  }, watchdogIntervalMs(limits))
+  watchdogTimer.unref()
+
+  // After the agent is gone: anything it left running (tracked descendants, and for a per-task workspace anything
+  // still working inside it) is killed before the workspace is released.
+  async function reapLeftovers() {
+    const alive = survivors(seen)
+    if (alive.length) await killTree(undefined, KILL_ESCALATION_MS, alive)
+    const inWorkspace = task.workspace ? pidsWithCwdIn(task.repo) : []
+    for (const pid of inWorkspace) { try { process.kill(pid, 'SIGKILL') } catch { /* gone */ } }
+    if (alive.length || inWorkspace.length) {
+      log(`[forge] reaped ${alive.length} leftover process(es)${inWorkspace.length ? ` and ${inWorkspace.length} still in the workspace` : ''}\n`)
+    }
+  }
+
   // Claude prints stream-json events: each becomes a short log line, never raw JSON. Codex output is kept as is.
   const claudeStream = provider === 'claude' ? new ClaudeStreamParser() : null
   if (claudeStream) proc.stdout.setEncoding('utf8') // decodes characters split across chunks
   proc.stdout.on('data', (data: Buffer | string) => {
+    watchdog.output()
+    const before = claudeStream?.outcome
     buffer += claudeStream ? claudeStream.push(String(data)) : data.toString()
+    if (claudeStream && claudeStream.outcome !== before) watchdog.result()
   })
 
   proc.stderr.on('data', (data: Buffer) => {
+    watchdog.output()
     const text = data.toString().split('\n').map(l => l ? `[stderr] ${l}` : '').join('\n')
     buffer += text
   })
@@ -160,6 +201,7 @@ export async function runTask(task: RunnerTask, emitter: EventEmitter): Promise<
   proc.on('close', async (code) => {
     if (settled) return
     settled = true
+    clearInterval(watchdogTimer)
     // Final flush before wrapping up
     if (flushTimer) clearInterval(flushTimer)
     if (claudeStream) buffer += claudeStream.end() + outcomeLine(claudeStream.outcome)
@@ -167,7 +209,10 @@ export async function runTask(task: RunnerTask, emitter: EventEmitter): Promise<
 
     activeProcs.delete(task.id)
 
-    if (code === 0) {
+    // Killed only because it would not exit after a successful result: the agent's work stands.
+    const finishedThenKilled = verdict?.kind === 'lingering' && claudeStream?.outcome !== undefined
+      && !claudeStream.outcome.isError
+    if (code === 0 || finishedThenKilled) {
       // Auto-commit if enabled
       if (task.autoCommit ?? config.autoCommit) {
         try {
@@ -195,13 +240,15 @@ export async function runTask(task: RunnerTask, emitter: EventEmitter): Promise<
       updateTaskStatus(task.id, 'completed')
       emitter.emit('event', makeEvent('complete', 'Task completed successfully'))
     } else {
-      const errMsg = `[forge] ${provider} exited with code ${code}\n`
+      const reason = verdict ? `watchdog: ${verdict.message}` : `${provider} exited with code ${code}`
+      const errMsg = `[forge] ${reason}\n`
       appendLog(task.id, errMsg)
-      setErrorMessage(task.id, `${provider} exited with code ${code}`)
+      setErrorMessage(task.id, reason)
       updateTaskStatus(task.id, 'failed')
       emitter.emit('event', makeEvent('error', errMsg))
     }
 
+    await reapLeftovers()
     await releaseWorkspace()
     emitter.emit('done')
     removeEmitter(task.id)
@@ -210,6 +257,7 @@ export async function runTask(task: RunnerTask, emitter: EventEmitter): Promise<
   proc.on('error', (err) => {
     if (settled) return
     settled = true
+    clearInterval(watchdogTimer)
     if (flushTimer) clearInterval(flushTimer)
     if (claudeStream) buffer += claudeStream.end()
     flush()
