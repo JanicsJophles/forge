@@ -72,6 +72,8 @@ export function bearerToken(req: IncomingMessage): string | undefined {
 export type RunnerAuthOptions = {
   /** Caller name -> token. Empty: no enforcement. */
   tokens: Readonly<Record<string, string>>
+  /** Require a token on every request except GET /health. */
+  all?: boolean
   warn?: (message: string) => void
   info?: (message: string) => void
   now?: () => number
@@ -81,11 +83,12 @@ const REFUSAL_LOG_INTERVAL_MS = 60_000
 const printable = (s: string) => s.replace(/[^\x20-\x7e]/g, '?').slice(0, 120)
 
 /** Express middleware enforcing the runner tokens. Logs the auth mode once. */
-export function runnerAuth({ tokens, warn = console.warn, info = console.log, now = Date.now }: RunnerAuthOptions): RequestHandler {
+export function runnerAuth({ tokens, all = false, warn = console.warn, info = console.log, now = Date.now }: RunnerAuthOptions): RequestHandler {
   const entries = Object.entries(tokens)
     .map(([name, token]) => [name, token.trim()] as const)
     .filter(([, token]) => token.length > 0)
   if (entries.length === 0) {
+    if (all) throw new Error('[auth] FORGE_RUNNER_AUTH=all requires at least one FORGE_RUNNER_TOKEN or FORGE_RUNNER_TOKEN_<NAME>. Refusing to start.')
     warn('[auth] FORGE_RUNNER_TOKEN is not set: task routes accept unauthenticated requests. Set it to require a bearer token.')
     return (_req, _res, next) => next()
   }
@@ -93,14 +96,14 @@ export function runnerAuth({ tokens, warn = console.warn, info = console.log, no
     if (token.length < 32) warn(`[auth] runner token "${name}" is shorter than 32 characters; use a long random value.`)
     if (!B64TOKEN.test(token)) warn(`[auth] runner token "${name}" has characters a bearer header cannot carry; it will never match.`)
   }
-  info(`[auth] runner tokens set (${entries.map(([name]) => name).join(', ')}): state-changing task routes require a bearer token.`)
+  info(`[auth] runner tokens set (${entries.map(([name]) => name).join(', ')}): ${all ? 'all requests except GET /health' : 'state-changing task routes'} require a bearer token.`)
 
   const expected = entries.map(([name, token]) => ({ name, digest: digest(token) }))
   let lastRefusalLog = -Infinity
   let refusedSinceLog = 0
 
   return (req: Request, res: Response, next: NextFunction) => {
-    if (!needsToken(req.method, req.path)) return next()
+    if (all ? (req.method === 'GET' && req.path === '/health') : !needsToken(req.method, req.path)) return next()
     const provided = bearerToken(req)
     // Hash so every comparison has a fixed length, and compare against every
     // token without stopping early, so timing says nothing about which matched.

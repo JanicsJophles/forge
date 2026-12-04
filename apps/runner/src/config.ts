@@ -22,6 +22,7 @@ export const config = {
   // Bearer tokens (caller name -> token) required on state-changing task routes; see routes/auth.ts.
   // None set = open, with a startup warning.
   runnerTokens: tokensFromEnv(process.env),
+  runnerAuthAll: process.env.FORGE_RUNNER_AUTH === 'all',
 } as const
 
 // Read once, then drop them from the environment: agents (and git hooks in the

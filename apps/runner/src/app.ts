@@ -8,7 +8,7 @@ import { reposRouter } from './routes/repos.js'
 import { agentStateRouter } from './routes/agent-state.js'
 import { dashboardRouter } from './routes/dashboard.js'
 
-export function createApp(auth: RunnerAuthOptions = { tokens: config.runnerTokens }): Express {
+export function createApp(auth: RunnerAuthOptions = { tokens: config.runnerTokens, all: config.runnerAuthAll }): Express {
   const app = express()
 
   // Before the body parser, so an unauthenticated write is refused unread.
