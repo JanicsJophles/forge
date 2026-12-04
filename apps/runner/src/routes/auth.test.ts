@@ -1,10 +1,11 @@
 import { test, after } from 'node:test'
 import assert from 'node:assert/strict'
-import { execFileSync } from 'node:child_process'
+import { execFileSync, spawnSync } from 'node:child_process'
 import fs from 'node:fs'
 import net from 'node:net'
 import os from 'node:os'
 import path from 'node:path'
+import { fileURLToPath } from 'node:url'
 import type { AddressInfo } from 'node:net'
 import type { IncomingMessage, Server } from 'node:http'
 
@@ -33,10 +34,10 @@ const servers: Server[] = []
 after(() => { for (const s of servers) s.close() })
 
 type Logs = { warn: string[]; info: string[] }
-async function start(token: string | Record<string, string> | undefined, now?: () => number): Promise<{ base: string; port: number; logs: Logs }> {
+async function start(token: string | Record<string, string> | undefined, now?: () => number, all = false): Promise<{ base: string; port: number; logs: Logs }> {
   const logs: Logs = { warn: [], info: [] }
   const tokens = typeof token === 'string' ? { default: token } : token ?? {}
-  const app = createApp({ tokens, now, warn: m => logs.warn.push(m), info: m => logs.info.push(m) })
+  const app = createApp({ tokens, now, all, warn: m => logs.warn.push(m), info: m => logs.info.push(m) })
   const server = app.listen(0, '127.0.0.1')
   servers.push(server)
   await new Promise(resolve => server.once('listening', resolve))
@@ -256,4 +257,75 @@ test('named tokens: each caller is accepted under its own name, others are refus
   assert.equal(s.logs.warn.length, 2)
   assert.match(s.logs.warn[1], /\(3 refusals since the last line\)$/)
   for (const line of [...s.logs.warn, ...s.logs.info]) assert.ok(!line.includes(BRIDGE) && !line.includes(MAC))
+})
+
+
+test('all mode fails closed without a configured nonblank token', () => {
+  for (const tokens of [{}, { default: '   ' }] as Record<string, string>[]) {
+    assert.throws(() => createApp({ tokens, all: true }), /FORGE_RUNNER_AUTH=all requires at least one FORGE_RUNNER_TOKEN/)
+  }
+})
+
+test('all mode protects every route family, including SSE and board writes', async () => {
+  const s = await start({ gateway: TOKEN }, undefined, true)
+  const done = seedTask('completed')
+  const routes = [
+    { method: 'GET', path: '/tasks', status: 200 },
+    { method: 'GET', path: `/tasks/${done}`, status: 200 },
+    { method: 'GET', path: `/tasks/${done}/stream`, status: 200 },
+    { method: 'GET', path: '/repos', status: 200 },
+    { method: 'GET', path: '/dashboard', status: 200 },
+    { method: 'GET', path: '/agent-state', status: 200 },
+    { method: 'GET', path: '/agent-events', status: 200 },
+    { method: 'GET', path: '/agent-context', status: 200 },
+    { method: 'POST', path: '/tasks', status: 400, body: '{}' },
+    { method: 'POST', path: '/agent-state/checkpoint', status: 200, body: '{"agentId":"all-test"}' },
+    { method: 'POST', path: '/agent-events', status: 201, body: '{"eventType":"agent_started"}' },
+    { method: 'DELETE', path: '/agent-state/all-test', status: 200 },
+    { method: 'GET', path: '/missing', status: 404 },
+    { method: 'HEAD', path: '/health', status: 200 },
+    { method: 'OPTIONS', path: '/health', status: 200 },
+  ]
+  for (const route of routes) {
+    const init = { method: route.method, headers: json, body: route.body }
+    const denied = await fetch(s.base + route.path, init)
+    assert.equal(denied.status, 401, `${route.method} ${route.path}`)
+    const allowed = await fetch(s.base + route.path, { ...init, headers: { ...json, Authorization: `Bearer ${TOKEN}` } })
+    assert.equal(allowed.status, route.status, `${route.method} ${route.path}`)
+    await allowed.text()
+  }
+  assert.equal((await fetch(`${s.base}/health`)).status, 200)
+  assert.equal((await fetch(`${s.base}/health?probe=1`)).status, 200)
+  assert.equal((await fetch(`${s.base}/health/`)).status, 401)
+})
+
+
+test('environment configuration fails startup closed and enables all mode', () => {
+  const env: NodeJS.ProcessEnv = { ...process.env, FORGE_RUNNER_AUTH: 'all' }
+  const runnerDir = fileURLToPath(new URL('../..', import.meta.url))
+  for (const key of Object.keys(env)) {
+    if (key.startsWith('FORGE_RUNNER_TOKEN')) delete env[key]
+  }
+  // Importing the real entry point exercises the environment-to-middleware wiring.
+  const missing = spawnSync(process.execPath, ['--import', 'tsx', 'src/index.ts'], {
+    cwd: runnerDir, env, encoding: 'utf8', timeout: 5000,
+  })
+  assert.notEqual(missing.status, 0)
+  assert.match(missing.stderr, /FORGE_RUNNER_AUTH=all requires at least one FORGE_RUNNER_TOKEN/)
+  const script = `
+    import { createApp } from './src/app.ts';
+    const server = createApp().listen(0, '127.0.0.1', async () => {
+      const port = server.address().port;
+      const response = await fetch('http://127.0.0.1:' + port + '/tasks');
+      console.log('RESULT=' + response.status);
+      server.close();
+    });
+  `
+  const configured = spawnSync(process.execPath, ['--import', 'tsx', '--input-type=module', '-e', script], {
+    cwd: runnerDir, env: { ...env, FORGE_RUNNER_TOKEN_GATEWAY: TOKEN }, encoding: 'utf8', timeout: 5000,
+  })
+  assert.equal(configured.status, 0, configured.stderr)
+  assert.match(configured.stdout, /RESULT=401/)
+  assert.ok(!configured.stdout.includes(TOKEN))
+  assert.ok(!configured.stderr.includes(TOKEN))
 })

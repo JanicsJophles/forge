@@ -84,12 +84,29 @@ All configuration is via environment variables (see [.env.example](apps/runner/.
 | Variable | Default | Description |
 |---|---|---|
 | `PORT` | `5000` | Server port |
+| `HOST` | `0.0.0.0` | Bind address; use `127.0.0.1` for local-only access |
+| `FORGE_RUNNER_AUTH` | *(unset)* | Set to `all` to require a token on every request except `GET /health`; startup fails without a token |
+| `FORGE_RUNNER_TOKEN` | *(unset)* | Bearer token for the default caller; `FORGE_RUNNER_TOKEN_<NAME>` adds a separate caller token |
 | `ALLOWED_REPO_PATHS` | *(required)* | Comma-separated absolute paths the agent can access |
 | `MAX_CONCURRENT_TASKS` | `2` | Max simultaneous agent runs |
 | `AUTO_COMMIT` | `true` | Commit changes after successful runs |
 | `COMMIT_MESSAGE_PREFIX` | `[forge]` | Prefix for auto-commit messages |
 | `CLAUDE_RUN_USER` | `forge` | Unprivileged user to run claude as (for root-started servers) |
 | `LOG_LEVEL` | `info` | Log verbosity |
+
+### LAN access
+
+For a runner exposed on a LAN, bind to its specific LAN address and enable authentication:
+
+```dotenv
+HOST=<lan ip>
+FORGE_RUNNER_AUTH=all
+FORGE_RUNNER_TOKEN_GATEWAY=<long random token for the gateway>
+```
+
+Use a distinct long random bearer-compatible token for each caller, with an uppercase alphanumeric suffix (up to 32 characters), so tokens can be rotated or revoked independently. Send `Authorization: Bearer <token>` on requests, including reads and SSE streams. Only `GET /health` is public. The dashboard also requires this header; a browser needs an authenticated proxy or client that supplies it. Bearer tokens do not encrypt traffic; use a protected network or TLS proxy on untrusted networks.
+
+With `FORGE_RUNNER_AUTH` unset, configured tokens protect state-changing task routes while reads and agent-board writes remain open. With no tokens, the runner accepts unauthenticated requests and warns at startup. Do not use that default for a LAN-exposed runner.
 
 ## API
 
