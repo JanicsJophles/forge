@@ -1,0 +1,71 @@
+import { chmodSync, mkdtempSync, writeFileSync } from 'node:fs'
+import { tmpdir } from 'node:os'
+import { join } from 'node:path'
+import type { AgentProvider } from '@forge/shared'
+
+/**
+ * A task's own pass to the Atlas gateway: it names one workspace and one member and expires by itself (two hours
+ * by default). It is given to the agent's process as an environment variable and nowhere else: never argv, the
+ * task row, the log or a file.
+ */
+export const TOKEN_ENV = 'ATLAS_TASK_TOKEN'
+const TOKEN = /^atask_[A-Za-z0-9_-]{1,440}\.[A-Za-z0-9_-]{43}$/
+
+/** The gateway's MCP endpoint, or null when this runner has none set up. */
+export function atlasUrl(raw = process.env.ATLAS_GATEWAY_URL): string | null {
+  if (!raw) return null
+  try {
+    const url = new URL(raw)
+    if (!['http:', 'https:'].includes(url.protocol) || url.username || url.password) return null
+    return `${url.origin}/mcp`
+  } catch { return null }
+}
+
+/** The token in a request's `atlasMcp`, undefined when it has none; throws when one is there but malformed. */
+export function taskToken(atlasMcp: unknown): string | undefined {
+  if (atlasMcp === undefined) return undefined
+  const token = (atlasMcp as { token?: unknown } | null)?.token
+  if (typeof token !== 'string' || !TOKEN.test(token)) throw new Error('atlasMcp is not valid')
+  return token
+}
+
+let claudeConfig: { url: string; file: string } | null = null
+/** One config file for every Claude task. It holds the variable's name, which Claude fills in, not a token. */
+function claudeConfigFile(url: string): string {
+  if (claudeConfig?.url === url) return claudeConfig.file
+  const dir = mkdtempSync(join(tmpdir(), 'forge-atlas-'))
+  chmodSync(dir, 0o755)
+  const file = join(dir, 'mcp.json')
+  writeFileSync(file, JSON.stringify({ mcpServers: { atlas: { type: 'http', url, headers: { Authorization: `Bearer \${${TOKEN_ENV}}` } } } }), { mode: 0o644 })
+  claudeConfig = { url, file }
+  return file
+}
+
+/** What to add to the agent's launch so it can use the Atlas tools: arguments that go first, and its environment. */
+export function atlasLaunch(provider: AgentProvider, token: string | undefined, url = atlasUrl()): { args: string[]; env: Record<string, string> } {
+  if (!token || !url) return { args: [], env: {} }
+  return {
+    env: { [TOKEN_ENV]: token },
+    args: provider === 'claude'
+      ? ['--mcp-config', claudeConfigFile(url)]
+      : ['-c', `mcp_servers.atlas.url=${JSON.stringify(url)}`, '-c', `mcp_servers.atlas.bearer_token_env_var=${JSON.stringify(TOKEN_ENV)}`],
+  }
+}
+
+/**
+ * Masks this task's token in agent output about to be stored or streamed. Codex output is otherwise kept as is.
+ * Output arrives in pieces, so an ending that could be the start of the token is held for the next call.
+ */
+export function tokenMasker(token: string | undefined): (text: string, last?: boolean) => string {
+  let held = ''
+  return (text, last = false) => {
+    if (!token) return text
+    let out = (held + text).split(token).join('***')
+    held = ''
+    if (last) return out
+    for (let n = Math.min(token.length - 1, out.length); n > 0; n--) {
+      if (out.endsWith(token.slice(0, n))) { held = out.slice(-n); out = out.slice(0, -n); break }
+    }
+    return out
+  }
+}
