@@ -1,4 +1,4 @@
-import { chmodSync, mkdtempSync, writeFileSync } from 'node:fs'
+import { chmodSync, existsSync, mkdtempSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import type { AgentProvider } from '@forge/shared'
@@ -32,7 +32,8 @@ export function taskToken(atlasMcp: unknown): string | undefined {
 let claudeConfig: { url: string; file: string } | null = null
 /** One config file for every Claude task. It holds the variable's name, which Claude fills in, not a token. */
 function claudeConfigFile(url: string): string {
-  if (claudeConfig?.url === url) return claudeConfig.file
+  // Temp folders get cleaned while the service runs, so it is written again when gone.
+  if (claudeConfig?.url === url && existsSync(claudeConfig.file)) return claudeConfig.file
   const dir = mkdtempSync(join(tmpdir(), 'forge-atlas-'))
   chmodSync(dir, 0o755)
   const file = join(dir, 'mcp.json')

@@ -2,7 +2,7 @@ import { test, before } from 'node:test'
 import assert from 'node:assert/strict'
 import { EventEmitter } from 'node:events'
 import { execFileSync } from 'node:child_process'
-import { chmod, mkdir, mkdtemp, readFile, realpath, writeFile } from 'node:fs/promises'
+import { chmod, mkdir, mkdtemp, readFile, realpath, unlink, writeFile } from 'node:fs/promises'
 import type { AddressInfo } from 'node:net'
 import { tmpdir, userInfo } from 'node:os'
 import path from 'node:path'
@@ -37,6 +37,9 @@ test('the token is in the environment, never in the arguments or the config file
   const config = await readFile(atlasLaunch('claude', TOKEN, 'http://gw/mcp').args[1], 'utf8')
   assert.ok(!config.includes('atask_'))
   assert.equal(JSON.parse(config).mcpServers.atlas.headers.Authorization, 'Bearer ${ATLAS_TASK_TOKEN}')
+  const file = atlasLaunch('claude', TOKEN, 'http://gw/mcp').args[1]
+  await unlink(file)
+  assert.ok((await readFile(atlasLaunch('claude', TOKEN, 'http://gw/mcp').args[1], 'utf8')).includes('http://gw/mcp'))
 })
 
 test('a printed token is masked', () => {
