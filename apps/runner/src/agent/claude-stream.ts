@@ -1,16 +1,29 @@
+import { changeLines, isSecretFile, relativePath, TASK_CODE_BYTES } from './change-lines.js'
 import { redact } from './redact.js'
 
-// Claude runs with `--output-format stream-json --verbose`: one JSON event per stdout line. The task log gets one
-// short human line per event instead (tool name and its first argument, a result marker, the final answer), so a
-// running task shows live progress and the database never stores raw event JSON.
+// Claude runs with `--output-format stream-json --verbose`: one JSON event per stdout line. The task log gets short
+// human lines instead (tool name and its first argument, the code of a change, a result marker, the final answer), so
+// a running task shows live progress and the database never stores raw event JSON.
 //
 // Log format, for consumers of task logs:
-//   [claude] session started (<model>)          [tool] <name>: <first argument>        -> ok | -> error: <start>
+//   [claude] session started (<model>)
+//   [tool] <name>: <first argument>             a tool call; a file in the workspace is named relative to it
+//     |@ <file>                                 the change an Edit, MultiEdit or Write makes, right under its [tool]
+//     |= <unchanged line>                       line: one |@ per block of nearby lines, then the lines themselves.
+//     |- <old line>                             At most CHANGE_LINES lines and CHANGE_BYTES per call, and
+//     |+ <new line>                             TASK_CODE_BYTES per task (change-lines.ts).
+//     |~ N more changed lines not kept (+A -R)  what those limits left out, or
+//     |~ hidden: this file can hold secrets     a file whose text is never logged
+//     -> ok | -> error: <start>                 the result of the only call still open. With more open:
+//     -> (N back) ok | -> (N back) error: ...   the result of the Nth newest open call (1 is the newest)
 //   [claude] <assistant text, one line>         [claude] finished: <subtype>, N turns, Xs
 //   then the final answer text verbatim (the agent's answer starts after the `[claude] finished:` line), then the
 //   runner's own `[forge] outcome: PR <url>` / `[forge] outcome: ABORTED <reason>` line.
-// Values that look like credentials are masked everywhere, and agent lines that start with "[forge]" are prefixed
-// with "[agent] " so only the runner writes lines starting with "[forge]".
+// The shape of a change is what the agent asked for: it was only made if the result says ok.
+// Values that look like credentials are masked everywhere. Agent text that starts a line like one of the markers above
+// ("[forge]", "[tool]", "  |+", ...) is prefixed with "[agent] ", so only the runner writes lines that start with them.
+// The `|` markers are punctuation only on purpose: Atlas hides private notes by matching runs of words, and a marker
+// with a word in it would break up a note quoted over several lines.
 
 /** Longest stdout line that is parsed; longer ones (huge tool results) are skipped up to their newline. */
 export const MAX_EVENT_LINE = 2 * 1024 * 1024
@@ -38,10 +51,15 @@ function oneLine(value: string, max: number): string {
 // The argument that says what a tool call is about, in the order tools name it.
 const ARG_KEYS = ['command', 'file_path', 'pattern', 'path', 'url', 'query', 'description', 'prompt', 'skill']
 
-export function firstArgument(input: unknown): string {
+const FILE_KEYS = new Set(['file_path', 'path'])
+
+export function firstArgument(input: unknown, cwd?: string): string {
   if (!input || typeof input !== 'object') return ''
   const record = input as Record<string, unknown>
-  for (const key of ARG_KEYS) if (typeof record[key] === 'string' && record[key]) return oneLine(record[key] as string, ARG_CHARS)
+  for (const key of ARG_KEYS) {
+    const value = record[key]
+    if (typeof value === 'string' && value) return oneLine(FILE_KEYS.has(key) ? relativePath(value, cwd) : value, ARG_CHARS)
+  }
   for (const value of Object.values(record)) if (typeof value === 'string' && value) return oneLine(value, ARG_CHARS)
   return ''
 }
@@ -54,9 +72,40 @@ function resultText(content: unknown): string {
   return ''
 }
 
-// Lines the runner writes start with "[forge]"; agent text that does is marked so it can't pass for one.
+// The runner's own lines start with these markers; agent text that does is marked so it can't pass for one.
 export function neutralize(text: string): string {
-  return text.replace(/^([ \t]*)\[forge\]/gim, '$1[agent] [forge]')
+  return text
+    .replace(/^([ \t]*)(\[(?:forge|tool|claude|stderr)\])/gim, '$1[agent] $2')
+    .replace(/^( {2}\|[@=+~-])(?=[ \t]|$)/gm, '[agent] $1')
+}
+
+/** What one run's log lines depend on beyond the event itself. */
+export interface StreamState {
+  /** The task's checkout: files in it are named relative to it. */
+  cwd?: string
+  /** Bytes of code this task may still log. */
+  code: { left: number }
+  /** Tool calls with no result yet, oldest first. */
+  open: { id: unknown; secret: boolean }[]
+}
+
+export function streamState(cwd?: string): StreamState {
+  return { cwd, code: { left: TASK_CODE_BYTES }, open: [] }
+}
+
+function filePath(input: unknown): string {
+  const path = input && typeof input === 'object' ? (input as Record<string, unknown>).file_path : undefined
+  return typeof path === 'string' ? path : ''
+}
+
+// Calls can run together and finish in any order, so a result says which one it belongs to unless only one is open.
+function resultLine(part: any, state: StreamState): string {
+  const at = state.open.findIndex(call => call.id !== undefined && call.id === part.tool_use_id)
+  const which = state.open.length > 1 || (state.open.length === 1 && at < 0) ? `(${at < 0 ? 0 : state.open.length - at} back) ` : ''
+  const call = at < 0 ? undefined : state.open.splice(at, 1)[0]
+  if (!part.is_error) return `  -> ${which}ok`
+  // A refused edit quotes the file back.
+  return `  -> ${which}error: ${call?.secret ? 'hidden, this file can hold secrets' : oneLine(resultText(part.content), ARG_CHARS)}`
 }
 
 export function parseOutcome(text: string, isError: boolean): ClaudeOutcome {
@@ -77,8 +126,8 @@ function trimTrailingNewlines(text: string): string {
   return text.slice(0, end)
 }
 
-/** The log lines for one event (usually one, none for bookkeeping events). */
-export function describeEvent(event: any, onOutcome?: (outcome: ClaudeOutcome) => void): string[] {
+/** The log lines for one event (none for bookkeeping events). `state` carries what one run's events share. */
+export function describeEvent(event: any, onOutcome?: (outcome: ClaudeOutcome) => void, state = streamState()): string[] {
   if (!event || typeof event !== 'object') return []
   switch (event.type) {
     case 'system':
@@ -87,10 +136,15 @@ export function describeEvent(event: any, onOutcome?: (outcome: ClaudeOutcome) =
       const lines: string[] = []
       for (const part of Array.isArray(event.message?.content) ? event.message.content : []) {
         if (part?.type === 'tool_use') {
-          const arg = firstArgument(part.input)
-          lines.push(`[tool] ${oneLine(String(part.name ?? 'tool'), 60)}${arg ? `: ${arg}` : ''}`)
+          const name = String(part.name ?? 'tool')
+          const arg = firstArgument(part.input, state.cwd)
+          lines.push(`[tool] ${oneLine(name, 60)}${arg ? `: ${arg}` : ''}`)
+          lines.push(...changeLines(name, part.input, { cwd: state.cwd, budget: state.code }))
+          state.open.push({ id: part.id, secret: isSecretFile(filePath(part.input)) })
         } else if (part?.type === 'text' && typeof part.text === 'string' && part.text.trim()) {
-          lines.push(`[claude] ${oneLine(part.text, TEXT_CHARS)}`)
+          const text = oneLine(part.text, TEXT_CHARS)
+          // The runner's own [claude] lines start with these words.
+          lines.push(`[claude] ${/^(?:finished:|session started|rate limit:)/i.test(text) ? '[agent] ' : ''}${text}`)
         }
       }
       return lines
@@ -99,7 +153,7 @@ export function describeEvent(event: any, onOutcome?: (outcome: ClaudeOutcome) =
       const lines: string[] = []
       for (const part of Array.isArray(event.message?.content) ? event.message.content : []) {
         if (part?.type !== 'tool_result') continue
-        lines.push(part.is_error ? `  -> error: ${oneLine(resultText(part.content), ARG_CHARS)}` : '  -> ok')
+        lines.push(resultLine(part, state))
       }
       return lines
     }
@@ -129,7 +183,11 @@ export class ClaudeStreamParser {
   private skipping = 0
   outcome: ClaudeOutcome | undefined
 
-  constructor(private readonly maxLine = MAX_EVENT_LINE) {}
+  private readonly state: StreamState
+
+  constructor(private readonly maxLine = MAX_EVENT_LINE, cwd?: string) {
+    this.state = streamState(cwd)
+  }
 
   /** Feed a decoded stdout chunk; returns the log text it produced (whole lines, each ending in \n). */
   push(chunk: string): string {
@@ -173,6 +231,6 @@ export class ClaudeStreamParser {
       // Not an event (a CLI warning, or plain text from an older CLI): keep it, shortened.
       return `${neutralize(oneLine(line, 2000))}\n`
     }
-    return describeEvent(event, outcome => { this.outcome = outcome }).map(l => `${l}\n`).join('')
+    return describeEvent(event, outcome => { this.outcome = outcome }, this.state).map(l => `${l}\n`).join('')
   }
 }

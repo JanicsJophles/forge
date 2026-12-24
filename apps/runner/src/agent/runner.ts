@@ -190,7 +190,7 @@ export async function runTask(task: RunnerTask, emitter: EventEmitter, atlasToke
   }
 
   // Claude prints stream-json events: each becomes a short log line, never raw JSON. Codex output is kept as is.
-  const claudeStream = provider === 'claude' ? new ClaudeStreamParser() : null
+  const claudeStream = provider === 'claude' ? new ClaudeStreamParser(undefined, task.repo) : null
   if (claudeStream) proc.stdout.setEncoding('utf8') // decodes characters split across chunks
   proc.stdout.on('data', (data: Buffer | string) => {
     watchdog.output()
