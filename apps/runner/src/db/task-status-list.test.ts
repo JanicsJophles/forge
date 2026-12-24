@@ -59,3 +59,23 @@ test('preview list stays bounded and newest-first on legacy schemas without a pr
     assert.ok(Buffer.byteLength(JSON.stringify(rows)) < 120_000)
   } finally { db.close() }
 })
+
+test('preview list keeps what was asked when Atlas put its branch steps in front', () => {
+  const db = new Database(':memory:')
+  try {
+    db.exec('CREATE TABLE tasks(id, repo, branch, status, created_at, started_at, completed_at, commit_sha, prompt, error_message, log)')
+    const insert = db.prepare(`INSERT INTO tasks VALUES (?, 'r', 'main', 'running', ?, NULL, NULL, NULL, ?, NULL, '')`)
+    const steps = `BRANCH SETUP — set by Atlas. Do this first:\n${'- a step\n'.repeat(200)}- git checkout -b my-branch origin/main`
+    insert.run('short', '4', `${steps}\n\nAdd a save button`)
+    insert.run('long', '3', `${steps}\n\n${'x'.repeat(300)}`)
+    insert.run('steps without an end', '2', 'BRANCH SETUP' + 'y'.repeat(900))
+    insert.run('nothing', '1', null)
+    const rows = readTaskPreviewList(db)
+    assert.deepEqual(rows.map(r => [r.prompt, r.prompt_truncated]), [
+      [`${steps}\n\nAdd a save button`, false],
+      [`${steps}\n\n${'x'.repeat(256)}`, true],
+      ['BRANCH SETUP' + 'y'.repeat(244), true],
+      [null, false],
+    ])
+  } finally { db.close() }
+})

@@ -41,13 +41,18 @@ export function readTaskStatusList(db: Database.Database): Record<string, unknow
   return rows.map(row => ({ ...row, read_projection_version: 1 }))
 }
 
+// Atlas puts its branch steps ("BRANCH SETUP ...", then an empty line) in front of what the person asked for. They are
+// longer than the preview, so without this a list could show neither the ask nor the branch the steps name.
+const SETUP_END = `instr(substr(prompt, 1, 8192), char(10, 10))`
+const PREVIEW_CHARS = `(256 + CASE WHEN substr(prompt, 1, 12) = 'BRANCH SETUP' AND ${SETUP_END} > 0 THEN ${SETUP_END} + 1 ELSE 0 END)`
+
 /** List labels need a small prompt preview, never the multi-megabyte execution log. */
 export function readTaskPreviewList(db: Database.Database): Record<string, unknown>[] {
   const provider = (db.pragma('table_info(tasks)') as { name: string }[])
     .some(column => column.name === 'provider') ? ', provider' : ''
   const rows = db.prepare(`SELECT id, repo, branch, status, created_at AS createdAt,
     started_at AS startedAt, completed_at AS completedAt, commit_sha AS commitSha,
-    substr(prompt, 1, 256) AS prompt, length(prompt) > 256 AS prompt_truncated,
+    substr(prompt, 1, ${PREVIEW_CHARS}) AS prompt, length(prompt) > ${PREVIEW_CHARS} AS prompt_truncated,
     substr(error_message, 1, 1024) AS errorMessage,
     length(COALESCE(log, '')) > 0 AS log_truncated${provider}
     FROM tasks ORDER BY created_at DESC LIMIT 20`).all() as Record<string, unknown>[]
