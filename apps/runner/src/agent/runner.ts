@@ -10,6 +10,7 @@ import {
 } from '../db/queries.js'
 import { removeEmitter, makeEvent } from './stream.js'
 import { gitPull, gitCommit } from './git.js'
+import { atlasLaunch, tokenMasker } from './atlas.js'
 import { providerCommand, executionIdentity, checkCodexLogin } from './provider.js'
 import { ClaudeStreamParser, type ClaudeOutcome } from './claude-stream.js'
 import { createWorkspace, finishWorkspace, workspaceLayout, type RunnerTask } from './workspace.js'
@@ -39,7 +40,8 @@ export function countActiveProcs(): number {
   return activeProcs.size
 }
 
-export async function runTask(task: RunnerTask, emitter: EventEmitter): Promise<void> {
+/** `atlasToken` is the task's pass to the Atlas gateway, passed beside the task so it is never stored with it. */
+export async function runTask(task: RunnerTask, emitter: EventEmitter, atlasToken?: string): Promise<void> {
   const provider = task.provider ?? 'claude'
   let identity: ReturnType<typeof executionIdentity>
   try {
@@ -113,12 +115,15 @@ export async function runTask(task: RunnerTask, emitter: EventEmitter): Promise<
   emitter.emit('event', makeEvent('log', startMsg))
 
   const command = providerCommand(provider)
+  const atlas = atlasLaunch(provider, atlasToken)
+  log(atlas.args.length ? '[forge] Atlas tools: on\n' : '[forge] Atlas tools: off (no task token)\n')
   const proc = spawn(
     command.command,
-    provider === 'claude' ? [...command.args, task.prompt] : command.args,
+    provider === 'claude' ? [...atlas.args, ...command.args, task.prompt] : [...command.args.slice(0, 1), ...atlas.args, ...command.args.slice(1)],
     {
       cwd: task.repo,
       ...identity,
+      env: { ...identity.env, ...atlas.env },
       // Own process group, so the agent never shares the runner's group when its tree is signalled.
       detached: true,
     }
@@ -138,10 +143,12 @@ export async function runTask(task: RunnerTask, emitter: EventEmitter): Promise<
   const MAX_CAPTURE_LOG = 256 * 1024 // 256KB
   let fullLog = ''
 
-  function flush() {
-    if (!buffer) return
-    const chunk = buffer
+  const mask = tokenMasker(atlasToken)
+  function flush(last = false) {
+    if (!buffer && !last) return
+    const chunk = mask(buffer, last)
     buffer = ''
+    if (!chunk) return
     if (fullLog.length < MAX_CAPTURE_LOG) {
       fullLog += chunk
     }
@@ -149,7 +156,7 @@ export async function runTask(task: RunnerTask, emitter: EventEmitter): Promise<
     emitter.emit('event', makeEvent('log', chunk))
   }
 
-  flushTimer = setInterval(flush, 500)
+  flushTimer = setInterval(() => flush(), 500)
 
   // A task that stops producing output, or finishes but never exits, is killed and reported instead of
   // sitting in `running` forever.
@@ -205,7 +212,7 @@ export async function runTask(task: RunnerTask, emitter: EventEmitter): Promise<
     // Final flush before wrapping up
     if (flushTimer) clearInterval(flushTimer)
     if (claudeStream) buffer += claudeStream.end() + outcomeLine(claudeStream.outcome)
-    flush()
+    flush(true)
 
     activeProcs.delete(task.id)
 
@@ -260,7 +267,7 @@ export async function runTask(task: RunnerTask, emitter: EventEmitter): Promise<
     clearInterval(watchdogTimer)
     if (flushTimer) clearInterval(flushTimer)
     if (claudeStream) buffer += claudeStream.end()
-    flush()
+    flush(true)
     activeProcs.delete(task.id)
 
     const errMsg = `[forge] failed to spawn ${provider}: ${err.message}. Check installation and login for the configured runner user.\n`

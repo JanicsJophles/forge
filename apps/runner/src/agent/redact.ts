@@ -43,7 +43,7 @@ const RULES: Rule[] = [
 
 // Well-known token formats, checked per run of token characters (one linear scan, anchored checks inside).
 const JWT = /^eyJ[A-Za-z0-9_-]+\.[A-Za-z0-9_-]+\.[A-Za-z0-9_-]+$/
-const KNOWN = /^(?:sk-(?:ant-)?[A-Za-z0-9_-]{10,}|gh[pousr]_[A-Za-z0-9]{20,}|github_pat_[A-Za-z0-9_]{20,}|xox[abposr]-[A-Za-z0-9-]{10,}|(?:AKIA|ASIA)[0-9A-Z]{16})/
+const KNOWN = /^(?:sk-(?:ant-)?[A-Za-z0-9_-]{10,}|gh[pousr]_[A-Za-z0-9]{20,}|github_pat_[A-Za-z0-9_]{20,}|xox[abposr]-[A-Za-z0-9-]{10,}|(?:AKIA|ASIA)[0-9A-Z]{16}|atask_[A-Za-z0-9_-]{10,})/
 
 function maskKnown(text: string): string {
   return text

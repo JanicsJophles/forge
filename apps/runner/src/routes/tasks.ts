@@ -2,6 +2,7 @@ import { Router, Request, Response } from 'express'
 import { v4 as uuidv4 } from 'uuid'
 import { config } from '../config.js'
 import { resolveAllowedRepo } from '../agent/repo-path.js'
+import { atlasUrl, taskToken } from '../agent/atlas.js'
 import { executionIdentity } from '../agent/provider.js'
 import {
   isAllowedTopic, taskWorkspacePath, validateWorkspace, workspaceLayout, workspaceTopic,
@@ -24,7 +25,9 @@ import { readTaskProjection, readTaskStatusList, readTaskPreviewList } from '../
 export const tasksRouter = Router()
 // Versioned contract, not a claim that either CLI is authenticated.
 tasksRouter.get('/capabilities', (_req, res) => {
-  res.json({ providerSelectionVersion: 1, providers: ['claude', 'codex'] })
+  res.json({ providerSelectionVersion: 1, providers: ['claude', 'codex'],
+    // The gateway sends a task token only to a runner that says it can use one.
+    ...(atlasUrl() ? { atlasMcp: 1 } : {}) })
 })
 
 // POST /tasks — create and kick off a task
@@ -53,6 +56,12 @@ tasksRouter.post('/', (req: Request, res: Response) => {
   }
   if (body.workspace !== undefined && body.repo !== undefined) {
     res.status(400).json({ error: 'give repo or workspace, not both' })
+    return
+  }
+
+  let atlasToken: string | undefined
+  try { atlasToken = taskToken((body as { atlasMcp?: unknown }).atlasMcp) } catch {
+    res.status(400).json({ error: 'atlasMcp is not valid' })
     return
   }
 
@@ -123,7 +132,7 @@ tasksRouter.post('/', (req: Request, res: Response) => {
   const emitter = createEmitter(task.id)
 
   // Run async — do not await here
-  runTask(task, emitter).catch((err) => {
+  runTask(task, emitter, atlasToken).catch((err) => {
     console.error('[runner] uncaught error in runTask', err)
   })
 
