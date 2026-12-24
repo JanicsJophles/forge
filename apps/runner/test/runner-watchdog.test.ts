@@ -101,3 +101,12 @@ test('a long build that keeps printing is never killed and completes', { skip: a
   assert.doesNotMatch(task.log, /\[forge\] watchdog/)
   assert.match(task.log, /\[claude\] finished: success/)
 })
+
+test('a task somebody stops says so, and is not blamed on the agent', { skip: asRoot }, async () => {
+  process.env.FAKE_MODE = 'busy'
+  const { killTask, CANCELLED_BY_REQUEST } = await import('../src/agent/runner.js')
+  setTimeout(() => assert.equal(killTask('stop-1'), true), 800)
+  const task = await run('stop-1', {})
+  assert.equal(task.status, 'failed')
+  assert.equal(task.errorMessage ?? task.error_message, CANCELLED_BY_REQUEST)
+})

@@ -13,10 +13,11 @@ import {
   getTask,
   listTasks,
   countActiveTasks,
+  setErrorMessage,
   updateTaskStatus,
 } from '../db/queries.js'
 import { createEmitter, getEmitter } from '../agent/stream.js'
-import { runTask, killTask } from '../agent/runner.js'
+import { runTask, killTask, CANCELLED_BY_REQUEST } from '../agent/runner.js'
 import { invalidWatchdogOverride } from '../agent/watchdog.js'
 import { getCurrentBranch } from '../agent/git.js'
 import { db } from '../db/schema.js'
@@ -239,7 +240,8 @@ tasksRouter.delete('/:id', (req: Request, res: Response) => {
 
   const killed = killTask(task.id)
   if (!killed) {
-    // Queued but not started yet — just mark failed
+    // Queued but not started yet: nothing to stop
+    setErrorMessage(task.id, CANCELLED_BY_REQUEST)
     updateTaskStatus(task.id, 'failed')
   }
 
