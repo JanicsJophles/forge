@@ -19,6 +19,8 @@ const FLAG_VALUE = String.raw`("[^"\n]*"?|'[^'\n]*'?|[^\s'"&;|-][^\s'"&;|]*)`
 type Rule = [RegExp, string | ((...m: string[]) => string)]
 
 const RULES: Rule[] = [
+  // A private key block, to its END line or the end of the text. First, so no later rule breaks up its lines.
+  [/-----BEGIN [A-Z0-9 ]{0,40}PRIVATE KEY(?: BLOCK)?-----[\s\S]*?(?:-----END [A-Z0-9 ]{0,40}PRIVATE KEY(?: BLOCK)?-----|$)/g, MASK],
   // NAME=value and --name=value where the name looks secret
   [new RegExp(String.raw`(^|[^A-Za-z0-9_-])(-{0,2}[A-Za-z_][A-Za-z0-9_-]{0,63})=${VALUE}`, 'g'),
     (whole, pre, name) => (SECRET_NAME.test(name) ? `${pre}${name}=${MASK}` : whole)],

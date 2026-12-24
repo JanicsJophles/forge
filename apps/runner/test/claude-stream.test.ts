@@ -20,7 +20,7 @@ test('a recorded run becomes short progress lines and the final answer, never ra
     '[claude] session started (claude-haiku-5-5)',
     '[tool] Bash: ls',
     '[tool] Read: /opt/repos/.tasks/t1/note.txt',
-    '  -> ok',
+    '  -> (1 back) ok', // the Read finished first
     '  -> ok',
     '[claude] PR: https://github.com/example/repo/pull/1',
     '[claude] finished: success, 3 turns, 11.6s',
