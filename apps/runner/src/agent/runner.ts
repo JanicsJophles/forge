@@ -19,11 +19,15 @@ import { killTree, processTree, pidsWithCwdIn, survivors, type Proc } from './pr
 
 // Active process handles keyed by taskId for SIGTERM support
 const activeProcs = new Map<string, ReturnType<typeof spawn>>()
+/** Atlas shows a task that ends with this reason as cancelled, not as failed (its gateway compares the words). */
+export const CANCELLED_BY_REQUEST = 'cancelled by request'
+const cancelled = new Set<string>()
 const KILL_ESCALATION_MS = Number(process.env.FORGE_KILL_GRACE_MS) || 15_000
 
 export function killTask(taskId: string): boolean {
   const proc = activeProcs.get(taskId)
   if (!proc) return false
+  cancelled.add(taskId)
   // Every descendant and the groups they lead: Bash tool shells and browsers run in groups of their own.
   void killTree(proc.pid, KILL_ESCALATION_MS)
   return true
@@ -215,11 +219,12 @@ export async function runTask(task: RunnerTask, emitter: EventEmitter, atlasToke
     flush(true)
 
     activeProcs.delete(task.id)
+    const stopped = cancelled.delete(task.id)
 
     // Killed only because it would not exit after a successful result: the agent's work stands.
     const finishedThenKilled = verdict?.kind === 'lingering' && claudeStream?.outcome !== undefined
       && !claudeStream.outcome.isError
-    if (code === 0 || finishedThenKilled) {
+    if (!stopped && (code === 0 || finishedThenKilled)) {
       // Auto-commit if enabled
       if (task.autoCommit ?? config.autoCommit) {
         try {
@@ -247,7 +252,8 @@ export async function runTask(task: RunnerTask, emitter: EventEmitter, atlasToke
       updateTaskStatus(task.id, 'completed')
       emitter.emit('event', makeEvent('complete', 'Task completed successfully'))
     } else {
-      const reason = verdict ? `watchdog: ${verdict.message}` : `${provider} exited with code ${code}`
+      const reason = stopped ? CANCELLED_BY_REQUEST
+        : verdict ? `watchdog: ${verdict.message}` : `${provider} exited with code ${code}`
       const errMsg = `[forge] ${reason}\n`
       appendLog(task.id, errMsg)
       setErrorMessage(task.id, reason)
