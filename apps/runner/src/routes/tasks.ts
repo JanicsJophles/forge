@@ -3,7 +3,7 @@ import { v4 as uuidv4 } from 'uuid'
 import { config } from '../config.js'
 import { resolveAllowedRepo } from '../agent/repo-path.js'
 import { atlasUrl, taskToken } from '../agent/atlas.js'
-import { executionIdentity } from '../agent/provider.js'
+import { CLAUDE_MODELS, executionIdentity, modelProblem } from '../agent/provider.js'
 import {
   isAllowedTopic, taskWorkspacePath, validateWorkspace, workspaceLayout, workspaceTopic,
   type RunnerTask, type TaskRequest, type WorkspaceRequest,
@@ -26,7 +26,7 @@ import { readTaskProjection, readTaskStatusList, readTaskPreviewList } from '../
 export const tasksRouter = Router()
 // Versioned contract, not a claim that either CLI is authenticated.
 tasksRouter.get('/capabilities', (_req, res) => {
-  res.json({ providerSelectionVersion: 1, providers: ['claude', 'codex'],
+  res.json({ providerSelectionVersion: 1, providers: ['claude', 'codex'], models: { claude: CLAUDE_MODELS },
     // The gateway sends a task token only to a runner that says it can use one.
     ...(atlasUrl() ? { atlasMcp: 1 } : {}) })
 })
@@ -37,6 +37,11 @@ tasksRouter.post('/', (req: Request, res: Response) => {
 
   if (body.provider !== undefined && body.provider !== 'claude' && body.provider !== 'codex') {
     res.status(400).json({ error: 'provider must be claude or codex' })
+    return
+  }
+  const badModel = modelProblem(body.provider ?? 'claude', body.model)
+  if (badModel) {
+    res.status(400).json({ error: badModel })
     return
   }
   if (body.autoCommit !== undefined && typeof body.autoCommit !== 'boolean') {
@@ -116,6 +121,7 @@ tasksRouter.post('/', (req: Request, res: Response) => {
   const task: RunnerTask = {
     id,
     provider: body.provider ?? 'claude',
+    ...(body.model ? { model: body.model } : {}),
     autoCommit: body.autoCommit ?? config.autoCommit,
     repo,
     branch,

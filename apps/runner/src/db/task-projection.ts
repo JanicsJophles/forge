@@ -11,9 +11,14 @@ export function decodeTail(bytes: Buffer): string {
   return bytes.subarray(start).toString('utf8')
 }
 
+/** The columns a database made by an older runner may not have yet. */
+function optionalColumns(db: Database.Database): string {
+  const have = new Set((db.pragma('table_info(tasks)') as { name: string }[]).map(column => column.name))
+  return ['provider', 'model'].filter(name => have.has(name)).map(name => `, ${name}`).join('')
+}
+
 export function readTaskProjection(db: Database.Database, id: string, view: TaskView) {
-  const provider = (db.pragma('table_info(tasks)') as { name: string }[])
-    .some(column => column.name === 'provider') ? ', provider' : ''
+  const optional = optionalColumns(db)
   const detail = view === 'detail'
     ? `, repo, branch, prompt, error_message AS errorMessage,
        substr(CAST(COALESCE(log, '') AS BLOB), -${LOG_TAIL_BYTES}) AS log_tail,
@@ -21,7 +26,7 @@ export function readTaskProjection(db: Database.Database, id: string, view: Task
     : ''
   const row = db.prepare(`SELECT id, status, created_at AS createdAt,
     started_at AS startedAt, completed_at AS completedAt, commit_sha AS commitSha
-    ${provider}${detail} FROM tasks WHERE id = ?`).get(id) as Record<string, unknown> | undefined
+    ${optional}${detail} FROM tasks WHERE id = ?`).get(id) as Record<string, unknown> | undefined
   if (!row) return undefined
   if (view === 'detail') {
     row.log = decodeTail(row.log_tail as Buffer)
@@ -33,10 +38,9 @@ export function readTaskProjection(db: Database.Database, id: string, view: Task
 
 /** Same last-20 ordering as /tasks, without loading prompts or logs into Node. */
 export function readTaskStatusList(db: Database.Database): Record<string, unknown>[] {
-  const provider = (db.pragma('table_info(tasks)') as { name: string }[])
-    .some(column => column.name === 'provider') ? ', provider' : ''
+  const optional = optionalColumns(db)
   const rows = db.prepare(`SELECT id, repo, status, created_at AS createdAt,
-    started_at AS startedAt, completed_at AS completedAt${provider}
+    started_at AS startedAt, completed_at AS completedAt${optional}
     FROM tasks ORDER BY created_at DESC LIMIT 20`).all() as Record<string, unknown>[]
   return rows.map(row => ({ ...row, read_projection_version: 1 }))
 }
@@ -48,13 +52,12 @@ const PREVIEW_CHARS = `(256 + CASE WHEN substr(prompt, 1, 12) = 'BRANCH SETUP' A
 
 /** List labels need a small prompt preview, never the multi-megabyte execution log. */
 export function readTaskPreviewList(db: Database.Database): Record<string, unknown>[] {
-  const provider = (db.pragma('table_info(tasks)') as { name: string }[])
-    .some(column => column.name === 'provider') ? ', provider' : ''
+  const optional = optionalColumns(db)
   const rows = db.prepare(`SELECT id, repo, branch, status, created_at AS createdAt,
     started_at AS startedAt, completed_at AS completedAt, commit_sha AS commitSha,
     substr(prompt, 1, ${PREVIEW_CHARS}) AS prompt, length(prompt) > ${PREVIEW_CHARS} AS prompt_truncated,
     substr(error_message, 1, 1024) AS errorMessage,
-    length(COALESCE(log, '')) > 0 AS log_truncated${provider}
+    length(COALESCE(log, '')) > 0 AS log_truncated${optional}
     FROM tasks ORDER BY created_at DESC LIMIT 20`).all() as Record<string, unknown>[]
   return rows.map(row => ({ ...row, prompt_truncated: Boolean(row.prompt_truncated),
     log_truncated: Boolean(row.log_truncated), read_projection_version: 1 }))

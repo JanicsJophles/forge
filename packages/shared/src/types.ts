@@ -3,6 +3,8 @@ export type AgentProvider = 'claude' | 'codex'
 
 export interface AgentTask {
   provider?: AgentProvider
+  /** The Claude model picked for this task. Absent: the runner account's own default. */
+  model?: string
   autoCommit?: boolean
   id: string
   repo: string
@@ -25,6 +27,7 @@ export interface TaskEvent {
 
 export interface RunRequest {
   provider?: AgentProvider
+  model?: string
   repo: string          // absolute path on the LXC / local machine
   branch?: string
   prompt: string
