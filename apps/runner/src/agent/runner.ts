@@ -118,7 +118,7 @@ export async function runTask(task: RunnerTask, emitter: EventEmitter, atlasToke
   appendLog(task.id, startMsg)
   emitter.emit('event', makeEvent('log', startMsg))
 
-  const command = providerCommand(provider)
+  const command = providerCommand(provider, task.model)
   const atlas = atlasLaunch(provider, atlasToken)
   log(atlas.args.length ? '[forge] Atlas tools: on\n' : '[forge] Atlas tools: off (no task token)\n')
   const proc = spawn(

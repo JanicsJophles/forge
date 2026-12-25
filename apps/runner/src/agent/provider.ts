@@ -2,13 +2,23 @@ import { execFileSync, spawn } from 'node:child_process'
 import { userInfo } from 'node:os'
 import type { AgentProvider } from '@forge/shared'
 
-export function providerCommand(provider: AgentProvider): { command: string; args: string[] } {
+/** The Claude models a task may ask for. The gateway offers what `GET /tasks/capabilities` lists here, nothing else. */
+export const CLAUDE_MODELS = ['claude-fable-5-2', 'claude-opus-5-6', 'claude-sonnet-5-6', 'claude-haiku-5-5'] as const
+
+/** Why this model cannot run on this engine, in words for the person who picked it. Null when it can, or none was picked. */
+export function modelProblem(provider: AgentProvider, model: unknown): string | null {
+  if (model === undefined) return null
+  if (provider !== 'claude') return 'a model can only be picked for Claude Code'
+  return (CLAUDE_MODELS as readonly unknown[]).includes(model) ? null : `model must be one of ${CLAUDE_MODELS.join(', ')}`
+}
+
+export function providerCommand(provider: AgentProvider, model?: string): { command: string; args: string[] } {
   switch (provider) {
     // stream-json (which needs --verbose with -p) gives one event per line: the runner turns them into live log lines.
     // FORGE_CLAUDE_COMMAND points tests (or a pinned install) at another binary; it takes the same arguments.
     case 'claude': return {
       command: process.env.FORGE_CLAUDE_COMMAND || 'claude',
-      args: ['--dangerously-skip-permissions', '-p', '--output-format', 'stream-json', '--verbose'],
+      args: ['--dangerously-skip-permissions', '-p', '--output-format', 'stream-json', '--verbose', ...(model ? ['--model', model] : [])],
     }
     // Stdin keeps user prompts out of argv. Codex's own sandbox (bubblewrap) cannot create its mount namespace in
     // the runner's unprivileged LXC ("bwrap: Failed to make / slave: Permission denied"), so every shell command

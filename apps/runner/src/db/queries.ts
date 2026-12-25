@@ -18,11 +18,13 @@ interface TaskRow {
   commit_sha: string | null
   workspace_repo: string | null
   workspace_base: string | null
+  model: string | null
 }
 
 function rowToTask(row: TaskRow): AgentTask {
   return {
     provider: row.provider,
+    model: row.model ?? undefined,
     autoCommit: row.auto_commit == null ? undefined : Boolean(row.auto_commit),
     id: row.id,
     repo: row.repo,
@@ -43,9 +45,9 @@ function rowToTask(row: TaskRow): AgentTask {
 export function insertTask(task: AgentTask): void {
   db.prepare(`
     INSERT INTO tasks (id, repo, branch, prompt, status, log, created_at, provider, auto_commit,
-      workspace_repo, workspace_base)
+      workspace_repo, workspace_base, model)
     VALUES (@id, @repo, @branch, @prompt, @status, @log, @createdAt, @provider, @autoCommit,
-      @workspaceRepo, @workspaceBase)
+      @workspaceRepo, @workspaceBase, @model)
   `).run({
     id: task.id,
     provider: task.provider ?? 'claude',
@@ -58,6 +60,7 @@ export function insertTask(task: AgentTask): void {
     createdAt: task.createdAt,
     workspaceRepo: task.workspace?.repo ?? null,
     workspaceBase: task.workspace?.base ?? null,
+    model: task.model ?? null,
   })
 }
 
