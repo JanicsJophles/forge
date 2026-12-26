@@ -29,7 +29,8 @@ export function readTaskProjection(db: Database.Database, id: string, view: Task
     ${optional}${detail} FROM tasks WHERE id = ?`).get(id) as Record<string, unknown> | undefined
   if (!row) return undefined
   if (view === 'detail') {
-    row.log = decodeTail(row.log_tail as Buffer)
+    // SQLite gives NULL, not an empty blob, for the tail of a log that has nothing in it yet.
+    row.log = decodeTail((row.log_tail as Buffer | null) ?? Buffer.alloc(0))
     row.log_truncated = Boolean(row.log_truncated)
     delete row.log_tail
   }

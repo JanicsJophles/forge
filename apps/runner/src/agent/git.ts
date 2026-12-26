@@ -10,6 +10,8 @@ export interface RunOpts {
   uid: number
   gid: number
   env?: NodeJS.ProcessEnv
+  /** Stops the command after this many milliseconds. */
+  timeout?: number
 }
 
 function git(args: string[], cwd: string, opts: RunOpts): string {
@@ -35,9 +37,11 @@ export function execAsAgent(file: string, args: string[], cwd: string, opts: Run
       uid: opts.uid,
       gid: opts.gid,
       ...(opts.env ? { env: opts.env } : {}),
+      ...(opts.timeout ? { timeout: opts.timeout, killSignal: 'SIGKILL' as const } : {}),
     }, (err, stdout, stderr) => {
+      if (err?.killed && opts.timeout) reject(new Error(`${file} ${args[0]} got no answer for ${Math.round(opts.timeout / 1000)} seconds`))
       // The message reaches the task log: credentials in it are masked.
-      if (err) reject(new Error(`${file} ${args[0]} failed: ${redact(String(stderr || err.message).trim(), 500)}`))
+      else if (err) reject(new Error(`${file} ${args[0]} failed: ${redact(String(stderr || err.message).trim(), 500)}`))
       else resolve(stdout.trim())
     })
   })
@@ -70,15 +74,23 @@ function ensureRepoOwnership(repoPath: string, opts: RunOpts): void {
   }
 }
 
-export function gitPull(repoPath: string, opts: RunOpts): void {
+/** How long a pull may take. A clone that is a little behind is fine; a runner that answers nobody is not. */
+export const PULL_TIMEOUT_MS = 60_000
+
+/**
+ * Brings the clone up to date before an agent starts. It never blocks the runner: on Dec 25 2026 one hanging
+ * connection froze every answer for minutes, and a build was marked failed while its agent worked on.
+ * Returns why the pull did not happen, or nothing. That is not fatal: the agent starts on the clone as it is.
+ */
+export async function gitPull(repoPath: string, opts: RunOpts): Promise<string | undefined> {
   ensureRepoOwnership(repoPath, opts)
-  // No upstream (e.g. a fresh local repo) makes this a no-op. As before, a failed pull is not fatal either:
-  // the agent starts on the clone as it is.
+  // No upstream (e.g. a fresh local repo) makes this a no-op.
+  const upstream = await gitAsync(['rev-parse', '--abbrev-ref', '--symbolic-full-name', '@{u}'], repoPath, { ...opts, timeout: 10_000 }).catch(() => '')
+  if (!upstream) return
   try {
-    const upstream = git(['rev-parse', '--abbrev-ref', '--symbolic-full-name', '@{u}'], repoPath, opts)
-    if (upstream) git(['pull', '--ff-only'], repoPath, opts)
-  } catch {
-    // no upstream, or the pull failed
+    await gitAsync(['pull', '--ff-only'], repoPath, { timeout: PULL_TIMEOUT_MS, ...opts })
+  } catch (err) {
+    return err instanceof Error ? err.message : 'git pull failed'
   }
 }
 

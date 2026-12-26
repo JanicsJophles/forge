@@ -89,8 +89,8 @@ export async function runTask(task: RunnerTask, emitter: EventEmitter, atlasToke
       await createWorkspace(workspaceLayout, task.id, task.workspace, task.branch, identity)
       log(`[forge] workspace ready: ${task.repo} on ${task.branch} from origin/${task.workspace.base}\n`)
     } else {
-      gitPull(task.repo, identity)
-      log(`[forge] git pull completed\n`)
+      const problem = await gitPull(task.repo, identity)
+      log(problem ? `[forge] starting on the clone as it is: ${problem}\n` : `[forge] git pull completed\n`)
     }
   } catch (err: any) {
     const what = task.workspace ? 'workspace setup' : 'git pull'
