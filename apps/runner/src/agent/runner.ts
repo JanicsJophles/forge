@@ -1,3 +1,4 @@
+import os from 'node:os'
 import { spawn } from 'node:child_process'
 import type { EventEmitter } from 'node:events'
 import { config } from '../config.js'
@@ -12,10 +13,11 @@ import { removeEmitter, makeEvent } from './stream.js'
 import { gitPull, gitCommit } from './git.js'
 import { atlasLaunch, tokenMasker } from './atlas.js'
 import { providerCommand, executionIdentity, checkCodexLogin } from './provider.js'
-import { ClaudeStreamParser, type ClaudeOutcome } from './claude-stream.js'
+import { ClaudeStreamParser, type ClaudeOutcome, failureReason } from './claude-stream.js'
 import { createWorkspace, finishWorkspace, workspaceLayout, type RunnerTask } from './workspace.js'
 import { StallWatchdog, watchdogLimits, watchdogIntervalMs, type StallVerdict } from './watchdog.js'
 import { killTree, processTree, pidsWithCwdIn, survivors, type Proc } from './proctree.js'
+import { liveLaunch, startLive } from '../live/index.js'
 
 // Active process handles keyed by taskId for SIGTERM support
 const activeProcs = new Map<string, ReturnType<typeof spawn>>()
@@ -127,13 +129,16 @@ export async function runTask(task: RunnerTask, emitter: EventEmitter, atlasToke
     {
       cwd: task.repo,
       ...identity,
-      env: { ...identity.env, ...atlas.env },
+      // The live view's addition comes first so nothing it sets can replace the task's own pass.
+      env: { ...identity.env, ...liveLaunch(identity, atlasToken), ...atlas.env },
       // Own process group, so the agent never shares the runner's group when its tree is signalled.
       detached: true,
     }
   )
 
   activeProcs.set(task.id, proc)
+  // Pictures of the browser the agent tests in, for its page in Atlas. Off unless the runner is set up for it.
+  const live = startLive(proc.pid, atlasToken, process.env, undefined, [identity.env.HOME, os.homedir()].filter((home): home is string => !!home))
   let settled = false
   proc.stdin.on('error', () => { /* early process exit is handled below */ })
   proc.stdin.end(provider === 'codex' ? task.prompt : undefined)
@@ -213,6 +218,7 @@ export async function runTask(task: RunnerTask, emitter: EventEmitter, atlasToke
     if (settled) return
     settled = true
     clearInterval(watchdogTimer)
+    void live.stop()
     // Final flush before wrapping up
     if (flushTimer) clearInterval(flushTimer)
     if (claudeStream) buffer += claudeStream.end() + outcomeLine(claudeStream.outcome)
@@ -256,7 +262,7 @@ export async function runTask(task: RunnerTask, emitter: EventEmitter, atlasToke
         : verdict ? `watchdog: ${verdict.message}` : `${provider} exited with code ${code}`
       const errMsg = `[forge] ${reason}\n`
       appendLog(task.id, errMsg)
-      setErrorMessage(task.id, reason)
+      setErrorMessage(task.id, (!stopped && !verdict && failureReason(claudeStream?.outcome)) || reason)
       updateTaskStatus(task.id, 'failed')
       emitter.emit('event', makeEvent('error', errMsg))
     }
@@ -271,6 +277,7 @@ export async function runTask(task: RunnerTask, emitter: EventEmitter, atlasToke
     if (settled) return
     settled = true
     clearInterval(watchdogTimer)
+    void live.stop()
     if (flushTimer) clearInterval(flushTimer)
     if (claudeStream) buffer += claudeStream.end()
     flush(true)
