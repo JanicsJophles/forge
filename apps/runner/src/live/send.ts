@@ -15,13 +15,15 @@ export function gatewayOrigin(raw = process.env.ATLAS_GATEWAY_URL): string | nul
 }
 
 export interface Sender {
-  live(jpeg: Buffer): Promise<void>
+  /** Resolves to whether the workspace wants its agents' tests recorded (the gateway says so with each picture). */
+  live(jpeg: Buffer): Promise<{ record: boolean }>
   /** A file to keep with the task (a recording). True when the gateway took it. */
   keep(file: Buffer, type: string, caption: string, kind: string): Promise<boolean>
 }
 
 export function gatewaySender(origin: string, token: string, post: typeof fetch = fetch): Sender {
   let refused = 0
+  let record = false
   const send = async (body: Buffer, headers: Record<string, string>, timeoutMs: number): Promise<boolean> => {
     if (refused >= GIVE_UP_AFTER) return false
     try {
@@ -32,6 +34,7 @@ export function gatewaySender(origin: string, token: string, post: typeof fetch 
       // A gateway that does not know live pictures yet would keep each one as a picture: stop at the first sign of it.
       if (headers['x-live'] && reply.status === 201) { refused = GIVE_UP_AFTER; return false }
       refused = reply.ok ? 0 : refused + 1
+      if (headers['x-live'] && reply.ok) record = reply.headers.get('x-record') === '1'
       return reply.ok
     } catch {
       // Unreachable is not refused: the next picture may get through.
@@ -39,7 +42,7 @@ export function gatewaySender(origin: string, token: string, post: typeof fetch 
     }
   }
   return {
-    async live(jpeg) { await send(jpeg, { 'content-type': 'image/jpeg', 'x-live': '1' }, SEND_TIMEOUT_MS) },
+    async live(jpeg) { return { record: await send(jpeg, { 'content-type': 'image/jpeg', 'x-live': '1' }, SEND_TIMEOUT_MS) && record } },
     keep: (file, type, caption, kind) => send(file, { 'content-type': type, 'x-caption': encodeURIComponent(caption), 'x-kind': kind }, 120_000),
   }
 }

@@ -84,6 +84,27 @@ agent, a browser with no port yet, or a browser with no page to show.
 
 To turn it off: remove the line and restart. Running tasks keep the setting they started with.
 
+## Recording the tests
+
+A workspace can ask for a video of its agents' tests (Atlas: Settings > General > Test recordings; off by
+default). The runner does not need to be told: each time the gateway takes a live picture it answers whether that
+workspace wants a recording, and the runner then keeps the same pictures.
+
+- **What it is.** The live view's own pictures, one every two seconds, written to one WebM by `ffmpeg` and played
+  back at four pictures a second. Nothing more is taken from the browser. A 66 second test run gave a 7.5 second,
+  140 KB video.
+- **Where it goes.** When the task ends the video is sent to the gateway with the task's pass, like the pictures an
+  agent sends itself, and shows under "What the agent saw". The file on the runner is removed as soon as it is sent
+  or given up on. The gateway keeps at most 25 MB of recordings per task and removes them after 14 days.
+- **Limits on the runner.** One `ffmpeg` per task, on one thread, at the lowest priority. At most 900 pictures
+  (30 minutes of testing) and 20 MB, after which the recording ends and the task goes on. A picture that arrives
+  while `ffmpeg` is behind is dropped, not queued. A window that changes size mid-run is left out from then on.
+- **Which ffmpeg.** `FORGE_FFMPEG` if set, else `ffmpeg` on the runner's PATH, else the small one Playwright
+  installs for its own videos (`~/.cache/ms-playwright/ffmpeg-*`, looked for in the agent user's home and the
+  runner's). None of them: no recording, and with `FORGE_LIVE_DEBUG=1` the log says so.
+- **Off switch on the runner.** `FORGE_RECORD_TESTS=off` refuses recordings for every workspace.
+- **Needs** the live view (`FORGE_LIVE_VIEW=on`): no pictures, no recording.
+
 ## The Android test phone (not built)
 
 The phone is an emulator on another host. It plugs into the same path at one point: the watcher's `take` function.

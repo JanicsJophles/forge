@@ -1,3 +1,4 @@
+import os from 'node:os'
 import { spawn } from 'node:child_process'
 import type { EventEmitter } from 'node:events'
 import { config } from '../config.js'
@@ -137,7 +138,7 @@ export async function runTask(task: RunnerTask, emitter: EventEmitter, atlasToke
 
   activeProcs.set(task.id, proc)
   // Pictures of the browser the agent tests in, for its page in Atlas. Off unless the runner is set up for it.
-  const live = startLive(proc.pid, atlasToken)
+  const live = startLive(proc.pid, atlasToken, process.env, undefined, [identity.env.HOME, os.homedir()].filter((home): home is string => !!home))
   let settled = false
   proc.stdin.on('error', () => { /* early process exit is handled below */ })
   proc.stdin.end(provider === 'codex' ? task.prompt : undefined)
@@ -217,7 +218,7 @@ export async function runTask(task: RunnerTask, emitter: EventEmitter, atlasToke
     if (settled) return
     settled = true
     clearInterval(watchdogTimer)
-    live.stop()
+    void live.stop()
     // Final flush before wrapping up
     if (flushTimer) clearInterval(flushTimer)
     if (claudeStream) buffer += claudeStream.end() + outcomeLine(claudeStream.outcome)
@@ -276,7 +277,7 @@ export async function runTask(task: RunnerTask, emitter: EventEmitter, atlasToke
     if (settled) return
     settled = true
     clearInterval(watchdogTimer)
-    live.stop()
+    void live.stop()
     if (flushTimer) clearInterval(flushTimer)
     if (claudeStream) buffer += claudeStream.end()
     flush(true)
