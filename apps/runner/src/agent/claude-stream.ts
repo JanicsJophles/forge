@@ -15,6 +15,8 @@ import { redact } from './redact.js'
 //     |~ N more changed lines not kept (+A -R)  what those limits left out, or
 //     |~ hidden: this file can hold secrets     a file whose text is never logged
 //     -> ok | -> error: <start>                 the result of the only call still open. With more open:
+//     -> ok: 16 passed                          a test command's own counts, when it printed them (numbers only:
+//     -> error: 2 failed, 14 passed. <start>    what a command printed is otherwise never logged)
 //     -> (N back) ok | -> (N back) error: ...   the result of the Nth newest open call (1 is the newest)
 //   [claude] <assistant text, one line>         [claude] finished: <subtype>, N turns, Xs
 //   then the final answer text verbatim (the agent's answer starts after the `[claude] finished:` line), then the
@@ -85,8 +87,24 @@ export interface StreamState {
   cwd?: string
   /** Bytes of code this task may still log. */
   code: { left: number }
-  /** Tool calls with no result yet, oldest first. */
-  open: { id: unknown; secret: boolean }[]
+  /** Tool calls with no result yet, oldest first. `tests`: a command that runs tests, whose counts are worth keeping. */
+  open: { id: unknown; secret: boolean; tests?: boolean }[]
+}
+
+const TEST_COMMAND = /\b(?:tests?|spec|e2e|check|playwright|cypress|vitest|jest|pytest|unittest|maestro)\b/i
+
+function lastCount(text: string, pattern: RegExp): number | undefined {
+  let found: number | undefined
+  for (const match of text.matchAll(pattern)) found = Number(match[1])
+  return found
+}
+
+/** "2 failed, 14 passed" from the end of what a test command printed, or ''. Built from the numbers alone. */
+export function testCounts(output: string): string {
+  const text = output.slice(-RESULT_CHARS)
+  const failed = lastCount(text, /\b(\d{1,7}) (?:failed|failing)\b/g) ?? lastCount(text, /^# fail (\d{1,7})$/gm)
+  const passed = lastCount(text, /\b(\d{1,7}) (?:passed|passing)\b/g) ?? lastCount(text, /^# pass (\d{1,7})$/gm)
+  return [failed ? `${failed} failed` : '', passed === undefined ? '' : `${passed} passed`].filter(Boolean).join(', ')
 }
 
 export function streamState(cwd?: string): StreamState {
@@ -103,9 +121,10 @@ function resultLine(part: any, state: StreamState): string {
   const at = state.open.findIndex(call => call.id !== undefined && call.id === part.tool_use_id)
   const which = state.open.length > 1 || (state.open.length === 1 && at < 0) ? `(${at < 0 ? 0 : state.open.length - at} back) ` : ''
   const call = at < 0 ? undefined : state.open.splice(at, 1)[0]
-  if (!part.is_error) return `  -> ${which}ok`
+  const counts = call?.tests ? testCounts(resultText(part.content)) : ''
+  if (!part.is_error) return `  -> ${which}ok${counts ? `: ${counts}` : ''}`
   // A refused edit quotes the file back.
-  return `  -> ${which}error: ${call?.secret ? 'hidden, this file can hold secrets' : oneLine(resultText(part.content), ARG_CHARS)}`
+  return `  -> ${which}error: ${counts ? `${counts}. ` : ''}${call?.secret ? 'hidden, this file can hold secrets' : oneLine(resultText(part.content), ARG_CHARS)}`
 }
 
 export function parseOutcome(text: string, isError: boolean): ClaudeOutcome {
@@ -140,7 +159,8 @@ export function describeEvent(event: any, onOutcome?: (outcome: ClaudeOutcome) =
           const arg = firstArgument(part.input, state.cwd)
           lines.push(`[tool] ${oneLine(name, 60)}${arg ? `: ${arg}` : ''}`)
           lines.push(...changeLines(name, part.input, { cwd: state.cwd, budget: state.code }))
-          state.open.push({ id: part.id, secret: isSecretFile(filePath(part.input)) })
+          const command = name === 'Bash' && typeof part.input?.command === 'string' ? part.input.command : ''
+          state.open.push({ id: part.id, secret: isSecretFile(filePath(part.input)), tests: TEST_COMMAND.test(command) })
         } else if (part?.type === 'text' && typeof part.text === 'string' && part.text.trim()) {
           const text = oneLine(part.text, TEXT_CHARS)
           // The runner's own [claude] lines start with these words.

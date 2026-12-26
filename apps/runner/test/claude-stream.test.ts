@@ -155,3 +155,27 @@ test('pathological output stays fast', () => {
   const newlines = '[forge]' + '\n'.repeat(500_000) + '\n'
   assert.ok(fastest(() => new ClaudeStreamParser().push(newlines)) < 150)
 })
+
+test('a test command keeps its own counts, and nothing else of what it printed', () => {
+  const use = (id: string, command: string) => ({ type: 'assistant', message: { content: [{ type: 'tool_use', id, name: 'Bash', input: { command } }] } })
+  const back = (id: string, content: string, is_error = false) => ({ type: 'user', message: { content: [{ type: 'tool_result', tool_use_id: id, is_error, content }] } })
+  const playwright = 'Running 16 tests using 4 workers\n  password=hunter2hunter2\n  2 failed\n    [chromium] › player.spec.ts:9:5 › resumes\n  14 passed (41.2s)'
+  const events = [
+    use('a', 'timeout 300 npx playwright test history player'), back('a', playwright.replace('  2 failed\n', '')),
+    use('b', 'npx playwright test | tail -5'), back('b', `Exit code 1\n${playwright}`, true),
+    use('c', 'npx vitest run'), back('c', ' Test Files  1 failed | 3 passed (4)\n      Tests  1 failed | 30 passed (31)'),
+    use('d', 'node --test'), back('d', '# tests 5\n# pass 5\n# fail 0'),
+    // Not a test: the same words in its output mean nothing.
+    use('e', 'git log --oneline'), back('e', 'abc 3 passed review'),
+    use('f', 'npm test'), back('f', 'no summary here'),
+  ]
+  const { log } = run(events.map(e => JSON.stringify(e)).join('\n') + '\n', 1 << 20)
+  assert.deepEqual(log.split('\n').filter(l => l.startsWith('  ->')), [
+    '  -> ok: 14 passed',
+    '  -> error: 2 failed, 14 passed. Exit code 1 Running 16 tests using 4 workers password=*** 2 failed [chromium] › player.spec.ts:9:5 › resumes 14 passed …',
+    '  -> ok: 1 failed, 30 passed',
+    '  -> ok: 5 passed',
+    '  -> ok',
+    '  -> ok',
+  ])
+})
