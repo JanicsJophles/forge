@@ -137,16 +137,17 @@ test('only browsers under this task are looked at, one picture at a time', async
   assert.deepEqual(asked, [4001])
   assert.equal(frames.length, 1)
   await watch.tick()
-  assert.equal(reads, 4, 'a command line is read once per process, not once per tick')
+  await watch.tick()
+  assert.equal(reads, 7, 'a browser is read once, anything else twice, and then never again')
 
   // A slow picture: the next tick does not start a second one.
   release = () => {}
   const slow = watch.tick()
   await watch.tick()
-  assert.equal(asked.length, 3)
+  assert.equal(asked.length, 4)
   release()
   await slow
-  assert.equal(frames.length, 3)
+  assert.equal(frames.length, 4)
 
   // The browser exits: said once, and nothing more is asked of anything.
   procs = [proc(11, 1), proc(12, 11), proc(98, 1), proc(99, 98)]
@@ -154,10 +155,10 @@ test('only browsers under this task are looked at, one picture at a time', async
   await watch.tick()
   await watch.tick()
   assert.equal(gone, 1)
-  assert.equal(asked.length, 3)
+  assert.equal(asked.length, 4)
   watch.stop()
   await watch.tick()
-  assert.equal(asked.length, 3)
+  assert.equal(asked.length, 4)
 })
 
 test('a failure is no picture, never an error', async () => {
@@ -273,4 +274,22 @@ test('the DevTools client reads a picture from a real WebSocket, and refuses one
     server.closeAllConnections()
     server.close()
   }
+})
+
+test('a browser seen in the instant before it became one is still found', async () => {
+  // Between fork and exec a process has its parent's command line, with the same id and start time as after.
+  let line = ['node', 'playwright']
+  const frames: Buffer[] = []
+  const misses: string[] = []
+  const watch = new BrowserWatch({
+    rootPid: 11, processes: () => [proc(11, 1), proc(12, 11)],
+    lines: pids => new Map(pids.map(p => [p, p === 12 ? line : ['claude']])),
+    take: async () => jpeg(10), onFrame: f => { frames.push(f) }, onMiss: why => { misses.push(why) },
+  })
+  await watch.tick()
+  assert.equal(frames.length, 0)
+  assert.deepEqual(misses, ['no browser under the agent'])
+  line = ['/x/chrome', '--remote-debugging-port=4001']
+  await watch.tick()
+  assert.equal(frames.length, 1)
 })

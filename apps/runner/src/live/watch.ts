@@ -114,6 +114,8 @@ export interface WatchOptions {
   onFrame: (jpeg: Buffer) => void | Promise<void>
   /** Called when a browser that was being shown is gone. */
   onGone?: () => void
+  /** Why a tick had no picture, for finding out what is wrong on a machine (FORGE_LIVE_DEBUG). */
+  onMiss?: (why: string) => void
   /** For tests. */
   processes?: () => Proc[]
   lines?: (pids: number[]) => Map<number, string[]>
@@ -126,6 +128,8 @@ export class BrowserWatch {
   private stopped = false
   /** What each process turned out to be, so a command line is read once per process, not once per tick. */
   private readonly known = new Map<string, Browser | null>()
+  /** Processes that did not look like a browser the first time they were seen. */
+  private readonly unsure = new Set<string>()
   private current: Browser | null = null
   frames = 0
 
@@ -148,12 +152,17 @@ export class BrowserWatch {
     const tree = processTree(this.options.rootPid, (this.options.processes ?? listProcesses)())
     const keys = new Set(tree.map(p => `${p.pid}|${p.start}`))
     for (const key of this.known.keys()) if (!keys.has(key)) this.known.delete(key)
+    for (const key of this.unsure) if (!keys.has(key)) this.unsure.delete(key)
     const fresh = tree.filter(p => !this.known.has(`${p.pid}|${p.start}`))
     const lines = fresh.length ? (this.options.lines ?? commandLines)(fresh.map(p => p.pid)) : new Map<number, string[]>()
     for (const p of fresh) {
+      const key = `${p.pid}|${p.start}`
       const args = lines.get(p.pid)
-      // A process seen in the instant before it becomes its program has no arguments yet: looked at again next time.
-      if (args) this.known.set(`${p.pid}|${p.start}`, asBrowser(p.pid, args))
+      // A process seen in the instant before it becomes its program has no arguments yet, or still has its
+      // parent's (same process id, same start time). So "not a browser" is only believed the second time.
+      if (!args) continue
+      const browser = asBrowser(p.pid, args)
+      if (browser || this.unsure.has(key)) { this.known.set(key, browser); this.unsure.delete(key) } else this.unsure.add(key)
     }
     const found = [...this.known.values()].filter((b): b is Browser => b !== null)
     const at = found.findIndex(b => b.pid === this.current?.pid)
@@ -166,12 +175,15 @@ export class BrowserWatch {
     this.busy = true
     try {
       let shown: Browser | null = null
-      for (const browser of this.browsers().slice(0, 4)) {
+      const browsers = this.browsers().slice(0, 4)
+      const miss = this.options.onMiss
+      if (!browsers.length) miss?.('no browser under the agent')
+      for (const browser of browsers) {
         const port = chosenPort(browser)
-        if (!port) continue
-        const jpeg = await (this.options.take ?? capture)(port).catch(() => null)
+        if (!port) { miss?.(`browser ${browser.pid}: no port yet`); continue }
+        const jpeg = await (this.options.take ?? capture)(port).catch((error: unknown) => { miss?.(`browser ${browser.pid}: ${error instanceof Error ? error.message : 'failed'}`); return null })
         if (this.stopped) return
-        if (!jpeg) continue
+        if (!jpeg) { miss?.(`browser ${browser.pid}: no page to show`); continue }
         shown = browser
         this.frames++
         await Promise.resolve(this.options.onFrame(jpeg)).catch(() => undefined)

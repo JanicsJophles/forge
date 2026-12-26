@@ -38,7 +38,8 @@ export function startLive(pid: number | undefined, token: string | undefined, en
   const origin = gatewayOrigin(env.ATLAS_GATEWAY_URL)
   if (!pid || !token || !origin || !liveViewOn(env)) return { stop() {} }
   const to = sender ?? gatewaySender(origin, token)
-  const watch = new BrowserWatch({ rootPid: pid, intervalMs: liveIntervalMs(env), onFrame: jpeg => to.live(jpeg) })
+  const onMiss = env.FORGE_LIVE_DEBUG === '1' ? (why: string) => console.error(`[live] ${pid}: ${why}`) : undefined
+  const watch = new BrowserWatch({ rootPid: pid, intervalMs: liveIntervalMs(env), onFrame: jpeg => to.live(jpeg), onMiss })
   watch.start()
   return { stop: () => watch.stop() }
 }

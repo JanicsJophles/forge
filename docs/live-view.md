@@ -78,6 +78,10 @@ measured on the Linux build machine.
    `sudo -u forge env NODE_OPTIONS="--require /var/lib/forge-live/chromium-port.cjs" node -e 'console.log(require("child_process").spawn.name)'`
    prints `spawn`.
 
+No picture on a task that is testing in a browser: add `FORGE_LIVE_DEBUG=1` and restart. The runner's own log
+(not the task's) then says, for each two seconds without a picture, which of these it was: no browser under the
+agent, a browser with no port yet, or a browser with no page to show.
+
 To turn it off: remove the line and restart. Running tasks keep the setting they started with.
 
 ## The Android test phone (not built)
