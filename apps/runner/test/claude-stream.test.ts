@@ -2,7 +2,7 @@ import { test } from 'node:test'
 import assert from 'node:assert/strict'
 import { readFileSync } from 'node:fs'
 import { join } from 'node:path'
-import { ClaudeStreamParser, describeEvent, firstArgument } from '../src/agent/claude-stream.js'
+import { ClaudeStreamParser, describeEvent, failureReason, firstArgument } from '../src/agent/claude-stream.js'
 import { providerCommand } from '../src/agent/provider.js'
 
 const fixture = (name: string) => readFileSync(join(import.meta.dirname, 'fixtures', name), 'utf8')
@@ -178,4 +178,13 @@ test('a test command keeps its own counts, and nothing else of what it printed',
     '  -> ok',
     '  -> ok',
   ])
+})
+
+test('says why Claude stopped, and never passes an answer off as a reason', () => {
+  assert.match(failureReason({ text: 'Not logged in · Please run /login', isError: true }) ?? '', /signed out/)
+  assert.match(failureReason({ text: 'Not logged in · Please run /login', isError: false }) ?? '', /signed out/)
+  assert.equal(failureReason({ text: 'Credit balance is too low', isError: true }), 'Credit balance is too low')
+  assert.equal(failureReason({ text: 'I added the test. PR: https://example.test/1', isError: false }), null)
+  assert.equal(failureReason({ text: `${'The page says please run /login. '.repeat(20)}`, isError: false }), null)
+  assert.equal(failureReason(undefined), null)
 })

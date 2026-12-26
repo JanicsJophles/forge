@@ -13,7 +13,7 @@ import { removeEmitter, makeEvent } from './stream.js'
 import { gitPull, gitCommit } from './git.js'
 import { atlasLaunch, tokenMasker } from './atlas.js'
 import { providerCommand, executionIdentity, checkCodexLogin } from './provider.js'
-import { ClaudeStreamParser, type ClaudeOutcome } from './claude-stream.js'
+import { ClaudeStreamParser, type ClaudeOutcome, failureReason } from './claude-stream.js'
 import { createWorkspace, finishWorkspace, workspaceLayout, type RunnerTask } from './workspace.js'
 import { StallWatchdog, watchdogLimits, watchdogIntervalMs, type StallVerdict } from './watchdog.js'
 import { killTree, processTree, pidsWithCwdIn, survivors, type Proc } from './proctree.js'
@@ -262,7 +262,7 @@ export async function runTask(task: RunnerTask, emitter: EventEmitter, atlasToke
         : verdict ? `watchdog: ${verdict.message}` : `${provider} exited with code ${code}`
       const errMsg = `[forge] ${reason}\n`
       appendLog(task.id, errMsg)
-      setErrorMessage(task.id, reason)
+      setErrorMessage(task.id, (!stopped && !verdict && failureReason(claudeStream?.outcome)) || reason)
       updateTaskStatus(task.id, 'failed')
       emitter.emit('event', makeEvent('error', errMsg))
     }

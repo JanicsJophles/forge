@@ -254,3 +254,16 @@ export class ClaudeStreamParser {
     return describeEvent(event, outcome => { this.outcome = outcome }, this.state).map(l => `${l}\n`).join('')
   }
 }
+
+/**
+ * Why Claude stopped, in words for the person who started the task, or null when it did not say. Without this the
+ * task only says "exited with code 1" and the reason sits in the log.
+ */
+export function failureReason(outcome: ClaudeOutcome | undefined): string | null {
+  const text = outcome?.text?.trim() ?? ''
+  if (!text) return null
+  if (text.length <= 300 && /not logged in|please run \/login|oauth (?:access )?token (?:has expired|revoked|is invalid)|invalid authentication credentials/i.test(text)) {
+    return 'Claude is signed out on the computer that runs the agents. Sign it in there, then run this again.'
+  }
+  return outcome?.isError ? oneLine(text, 300) : null
+}
