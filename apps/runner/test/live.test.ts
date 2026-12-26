@@ -1,0 +1,276 @@
+import { test } from 'node:test'
+import assert from 'node:assert/strict'
+import { spawnSync } from 'node:child_process'
+import { createServer } from 'node:http'
+import { mkdtempSync, mkdirSync, readFileSync, rmSync, writeFileSync } from 'node:fs'
+import { tmpdir } from 'node:os'
+import { join } from 'node:path'
+import { installPreload, nodeOptions, probePreload, PRELOAD_SOURCE } from '../src/live/preload.js'
+import { asBrowser, BrowserWatch, chosenPort, commandLines, MAX_FRAME_BYTES } from '../src/live/watch.js'
+import { gatewayOrigin, gatewaySender } from '../src/live/send.js'
+import { liveLaunch, liveViewOn, startLive } from '../src/live/index.js'
+import type { Proc } from '../src/agent/proctree.js'
+
+const dir = mkdtempSync(join(tmpdir(), 'forge-live-test-'))
+test.after(() => rmSync(dir, { recursive: true, force: true }))
+
+/** Runs a script in a Node process that loaded the preload, and returns what it printed. */
+function withPreload(script: string): string {
+  const file = installPreload([join(dir, 'pre')])
+  assert.ok(file)
+  const out = spawnSync(process.execPath, ['-e', script], { env: { ...process.env, NODE_OPTIONS: nodeOptions(undefined, file) }, encoding: 'utf8' })
+  assert.equal(out.status, 0, out.stderr)
+  return out.stdout.trim()
+}
+
+// A stand-in for Chromium: a script named like it that prints the arguments it was started with.
+function fakeBrowser(name: string): string {
+  const folder = join(dir, 'bin')
+  mkdirSync(folder, { recursive: true })
+  const file = join(folder, name)
+  writeFileSync(file, '#!/bin/sh\nfor a in "$@"; do printf "%s\\n" "$a"; done\n', { mode: 0o755 })
+  return file
+}
+const started = (file: string, args: string[]) => withPreload(
+  `const cp=require('child_process');const a=${JSON.stringify(args)};const p=cp.spawn(${JSON.stringify(file)},a,{stdio:['ignore','inherit','inherit']});p.on('close',()=>{if(a.length!==${args.length})throw new Error('the caller\\'s list was changed')})`,
+).split('\n').filter(Boolean)
+
+test('the preload gives a Chromium started with a debugging pipe a port of its own choosing too', () => {
+  const chrome = fakeBrowser('chrome-headless-shell')
+  assert.deepEqual(started(chrome, ['--headless', '--remote-debugging-pipe', '--user-data-dir=/tmp/p', 'about:blank']),
+    ['--headless', '--remote-debugging-pipe', '--remote-debugging-port=0', '--user-data-dir=/tmp/p', 'about:blank'])
+})
+
+test('the preload leaves everything else exactly as it was', () => {
+  const chrome = fakeBrowser('chrome')
+  // Already has a port, or was not asked for remote debugging at all.
+  assert.deepEqual(started(chrome, ['--remote-debugging-pipe', '--remote-debugging-port=9333']), ['--remote-debugging-pipe', '--remote-debugging-port=9333'])
+  assert.deepEqual(started(chrome, ['--headless', 'https://example.com']), ['--headless', 'https://example.com'])
+  // Not a browser, whatever its arguments say.
+  assert.deepEqual(started(fakeBrowser('firefox'), ['--remote-debugging-pipe']), ['--remote-debugging-pipe'])
+  assert.deepEqual(started(fakeBrowser('my-chrome-wrapper.sh'), ['--remote-debugging-pipe']), ['--remote-debugging-pipe'])
+  // Other ways to start a program are not touched, and spawn still works without an argument list.
+  assert.equal(withPreload(`const cp=require('child_process');process.stdout.write(cp.execFileSync('/bin/echo',['hi']).toString()+cp.spawnSync('/bin/echo',['there']).stdout)`), 'hi\nthere')
+  assert.equal(withPreload(`require('child_process').spawn('/bin/echo',{stdio:'inherit'})`), '')
+  assert.equal(withPreload(`import('node:child_process').then(m=>m.spawn('/bin/echo',['esm'],{stdio:'inherit'}))`), 'esm')
+})
+
+test('the preload is only used once a real Node process has started with it', () => {
+  const file = installPreload([join(dir, 'probe')])
+  assert.ok(file)
+  assert.equal(readFileSync(file, 'utf8'), PRELOAD_SOURCE)
+  assert.equal(probePreload(file, { env: process.env }), true)
+  assert.equal(probePreload(join(dir, 'missing.cjs'), { env: process.env }), false)
+  writeFileSync(join(dir, 'broken.cjs'), 'this is not javascript (')
+  assert.equal(probePreload(join(dir, 'broken.cjs'), { env: process.env }), false)
+  // A folder whose name NODE_OPTIONS would split is never used; the next one is.
+  assert.equal(installPreload([join(dir, 'has space')]), null)
+  assert.equal(installPreload([join(dir, 'has space'), join(dir, 'fine')]), join(dir, 'fine', 'chromium-port.cjs'))
+  assert.equal(nodeOptions('--max-old-space-size=4096', '/x/p.cjs'), '--max-old-space-size=4096 --require /x/p.cjs')
+  assert.equal(nodeOptions('--require /x/p.cjs', '/x/p.cjs'), '--require /x/p.cjs')
+})
+
+test('off unless the runner says on, and then only with a task pass and a gateway to send to', () => {
+  const identity = { env: process.env }
+  assert.equal(liveViewOn({}), false)
+  assert.deepEqual(liveLaunch(identity, 'atask_x', { ATLAS_GATEWAY_URL: 'http://gw:3000' }), {})
+  assert.deepEqual(liveLaunch(identity, undefined, { FORGE_LIVE_VIEW: 'on', ATLAS_GATEWAY_URL: 'http://gw:3000' }), {})
+  assert.deepEqual(liveLaunch(identity, 'atask_x', { FORGE_LIVE_VIEW: 'on' }), {})
+  const on = liveLaunch(identity, 'atask_x', { FORGE_LIVE_VIEW: 'on', ATLAS_GATEWAY_URL: 'http://gw:3000', FORGE_LIVE_DIR: join(dir, 'on') })
+  assert.match(on.NODE_OPTIONS ?? '', /--require \S+chromium-port\.cjs$/)
+  // Nothing starts without all three either.
+  startLive(process.pid, 'atask_x', {}).stop()
+  startLive(undefined, 'atask_x', { FORGE_LIVE_VIEW: 'on', ATLAS_GATEWAY_URL: 'http://gw:3000' }).stop()
+})
+
+test('a browser is the main process of a Chromium with a debugging port, never a helper', () => {
+  assert.deepEqual(asBrowser(7, ['/x/chrome', '--remote-debugging-pipe', '--remote-debugging-port=0', '--user-data-dir=/tmp/my profile']), { pid: 7, port: 0, profile: '/tmp/my profile' })
+  assert.deepEqual(asBrowser(7, ['/x/chrome', '--remote-debugging-port=9222']), { pid: 7, port: 9222, profile: '' })
+  assert.equal(asBrowser(7, ['/x/chrome', '--type=renderer', '--remote-debugging-port=0', '--user-data-dir=/tmp/p']), null)
+  assert.equal(asBrowser(7, ['/x/chrome', '--remote-debugging-pipe', '--user-data-dir=/tmp/p']), null)
+  assert.equal(asBrowser(7, ['/x/chrome', '--remote-debugging-port=0']), null)
+  assert.equal(asBrowser(7, ['/x/chrome', '--remote-debugging-port=99999', '--user-data-dir=/tmp/p']), null)
+
+  const profile = join(dir, 'profile')
+  mkdirSync(profile, { recursive: true })
+  assert.equal(chosenPort({ pid: 7, port: 0, profile }), null)
+  writeFileSync(join(profile, 'DevToolsActivePort'), '45123\n/devtools/browser/abc\n')
+  assert.equal(chosenPort({ pid: 7, port: 0, profile }), 45123)
+  writeFileSync(join(profile, 'DevToolsActivePort'), 'not a port')
+  assert.equal(chosenPort({ pid: 7, port: 0, profile }), null)
+  assert.equal(chosenPort({ pid: 7, port: 9222, profile: '' }), 9222)
+})
+
+test('command lines are read from /proc where there is one', () => {
+  const proc = join(dir, 'proc')
+  mkdirSync(join(proc, '41'), { recursive: true })
+  writeFileSync(join(proc, '41', 'cmdline'), ['/x/chrome', '--user-data-dir=/tmp/my profile', '--remote-debugging-port=0', ''].join('\0'))
+  assert.deepEqual(commandLines([41, 42], proc).get(41), ['/x/chrome', '--user-data-dir=/tmp/my profile', '--remote-debugging-port=0'])
+  assert.equal(commandLines([], proc).size, 0)
+  // Elsewhere `ps` answers; this process is there.
+  assert.ok((commandLines([process.pid], join(dir, 'no-proc')).get(process.pid) ?? []).length > 0)
+})
+
+const proc = (pid: number, ppid: number): Proc => ({ pid, ppid, pgid: pid, start: `t${pid}` })
+const jpeg = (n: number) => Buffer.concat([Buffer.from([0xff, 0xd8, 0xff]), Buffer.alloc(n, 1)])
+
+test('only browsers under this task are looked at, one picture at a time', async () => {
+  const lines = new Map<number, string[]>([
+    [11, ['claude']], [12, ['node', 'playwright']],
+    [13, ['/x/chrome', '--remote-debugging-port=4001']],
+    [14, ['/x/chrome', '--type=renderer', '--remote-debugging-port=4001']],
+    [99, ['/x/chrome', '--remote-debugging-port=4999']], // another task's
+  ])
+  let procs = [proc(11, 1), proc(12, 11), proc(13, 12), proc(14, 13), proc(98, 1), proc(99, 98)]
+  const asked: number[] = []
+  const frames: Buffer[] = []
+  let gone = 0
+  let reads = 0
+  let release: (() => void) | undefined
+  const watch = new BrowserWatch({
+    rootPid: 11, processes: () => procs,
+    lines: pids => { reads += pids.length; return new Map(pids.map(p => [p, lines.get(p) ?? []])) },
+    take: async port => { asked.push(port); if (release === undefined) return jpeg(10); await new Promise<void>(r => { release = r }); return jpeg(20) },
+    onFrame: f => { frames.push(f) }, onGone: () => { gone++ },
+  })
+  await watch.tick()
+  assert.deepEqual(asked, [4001])
+  assert.equal(frames.length, 1)
+  await watch.tick()
+  assert.equal(reads, 4, 'a command line is read once per process, not once per tick')
+
+  // A slow picture: the next tick does not start a second one.
+  release = () => {}
+  const slow = watch.tick()
+  await watch.tick()
+  assert.equal(asked.length, 3)
+  release()
+  await slow
+  assert.equal(frames.length, 3)
+
+  // The browser exits: said once, and nothing more is asked of anything.
+  procs = [proc(11, 1), proc(12, 11), proc(98, 1), proc(99, 98)]
+  release = undefined
+  await watch.tick()
+  await watch.tick()
+  assert.equal(gone, 1)
+  assert.equal(asked.length, 3)
+  watch.stop()
+  await watch.tick()
+  assert.equal(asked.length, 3)
+})
+
+test('a failure is no picture, never an error', async () => {
+  const frames: Buffer[] = []
+  const watch = new BrowserWatch({
+    rootPid: 11, processes: () => [proc(11, 1), proc(13, 11)],
+    lines: () => new Map([[13, ['/x/chrome', '--remote-debugging-port=4001']]]),
+    take: async () => { throw new Error('connection refused') },
+    onFrame: f => { frames.push(f) },
+  })
+  await watch.tick()
+  const throwing = new BrowserWatch({ rootPid: 11, processes: () => { throw new Error('ps failed') }, onFrame: () => {} })
+  await throwing.tick()
+  const refusing = new BrowserWatch({
+    rootPid: 11, processes: () => [proc(11, 1), proc(13, 11)],
+    lines: () => new Map([[13, ['/x/chrome', '--remote-debugging-port=4001']]]),
+    take: async () => jpeg(5), onFrame: async () => { throw new Error('gateway down') },
+  })
+  await refusing.tick()
+  assert.equal(frames.length, 0)
+  assert.equal(refusing.frames, 1)
+})
+
+test('pictures go to the gateway as the task, and stop when it keeps saying no', async () => {
+  assert.equal(gatewayOrigin('http://10.0.0.5:3000/mcp'), 'http://10.0.0.5:3000')
+  assert.equal(gatewayOrigin('http://user:pw@gw'), null)
+  assert.equal(gatewayOrigin('ftp://gw'), null)
+  assert.equal(gatewayOrigin(undefined), null)
+
+  const seen: { url: string; headers: Record<string, string>; size: number }[] = []
+  let status = 204
+  const post = (async (url: string, init: any) => {
+    seen.push({ url, headers: init.headers, size: init.body.length })
+    return new Response(null, { status })
+  }) as unknown as typeof fetch
+  const sender = gatewaySender('http://gw:3000', 'atask_pass.sig', post)
+  await sender.live(jpeg(10))
+  assert.deepEqual(seen[0], { url: 'http://gw:3000/forge/task-media', size: 13, headers: { authorization: 'Bearer atask_pass.sig', 'content-type': 'image/jpeg', 'x-live': '1' } })
+  status = 401
+  for (let i = 0; i < 9; i++) await sender.live(jpeg(10))
+  assert.equal(seen.length, 6, 'five refusals in a row and it stops asking')
+
+  // A gateway from before live pictures would keep every one of them as a picture: one is sent, then no more.
+  status = 201
+  const old = gatewaySender('http://gw:3000', 'atask_pass.sig', post)
+  await old.live(jpeg(10))
+  await old.live(jpeg(10))
+  assert.equal(seen.length, 7)
+
+  // Unreachable is not a refusal: it keeps trying.
+  const down = gatewaySender('http://gw:3000', 'atask_pass.sig', (async () => { throw new Error('ECONNREFUSED') }) as unknown as typeof fetch)
+  for (let i = 0; i < 8; i++) await down.live(jpeg(10))
+  assert.ok(MAX_FRAME_BYTES <= 400 * 1024, 'a picture always fits what the gateway takes')
+})
+
+test('the DevTools client reads a picture from a real WebSocket, and refuses one that is too large', async () => {
+  const { getJson, openSession } = await import('../src/live/cdp.js')
+  const { createHash } = await import('node:crypto')
+  const big = 'x'.repeat(200_000)
+  const server = createServer((req, res) => { res.setHeader('content-type', 'application/json'); res.end(JSON.stringify([{ type: 'page', url: 'http://app/', title: req.url }])) })
+  server.on('upgrade', (req, socket) => {
+    const accept = createHash('sha1').update(`${req.headers['sec-websocket-key']}258EAFA5-E914-47DA-95CA-C5AB0DC85B11`).digest('base64')
+    socket.write(`HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Accept: ${accept}\r\n\r\n`)
+    const say = (text: string, split = false) => {
+      const payload = Buffer.from(text)
+      const head = (fin: boolean, op: number, n: number) => n < 126 ? Buffer.from([(fin ? 0x80 : 0) | op, n])
+        : n < 65536 ? Buffer.from([(fin ? 0x80 : 0) | op, 126, n >> 8, n & 255])
+          : Buffer.concat([Buffer.from([(fin ? 0x80 : 0) | op, 127, 0, 0, 0, 0]), (() => { const b = Buffer.alloc(4); b.writeUInt32BE(n); return b })()])
+      if (!split) { socket.write(Buffer.concat([head(true, 1, payload.length), payload])); return }
+      const half = payload.length >> 1 // one message in two frames, as a browser sends a large one
+      socket.write(Buffer.concat([head(false, 1, half), payload.subarray(0, half)]))
+      socket.write(Buffer.concat([head(true, 0, payload.length - half), payload.subarray(half)]))
+    }
+    let buffered = Buffer.alloc(0)
+    socket.on('error', () => { /* the client hung up */ })
+    socket.on('data', chunk => {
+      buffered = Buffer.concat([buffered, chunk])
+      for (;;) {
+        if (buffered.length < 2) return
+        let length = buffered[1] & 0x7f
+        let at = 2
+        if (length === 126) { length = buffered.readUInt16BE(2); at = 4 }
+        if (buffered.length < at + 4 + length) return
+        const mask = buffered.subarray(at, at + 4)
+        const body = Buffer.from(buffered.subarray(at + 4, at + 4 + length).map((b, i) => b ^ mask[i & 3]))
+        buffered = buffered.subarray(at + 4 + length)
+        const msg = JSON.parse(body.toString())
+        if (msg.method === 'Echo') say(JSON.stringify({ id: msg.id, result: msg.params }))
+        if (msg.method === 'Big') say(JSON.stringify({ id: msg.id, result: { data: big } }), true)
+        if (msg.method === 'Fail') say(JSON.stringify({ id: msg.id, error: { message: 'no such thing' } }))
+        if (msg.method === 'Event') { say(JSON.stringify({ method: 'Page.thing', params: { n: 1 } })); say(JSON.stringify({ id: msg.id, result: {} })) }
+      }
+    })
+  })
+  await new Promise<void>(r => server.listen(0, '127.0.0.1', r))
+  const port = (server.address() as { port: number }).port
+  try {
+    assert.deepEqual(await getJson(port, '/json/list', 1000), [{ type: 'page', url: 'http://app/', title: '/json/list' }])
+    const session = await openSession(port, '/devtools/page/1', 1000, 1024 * 1024)
+    assert.deepEqual(await session.send('Echo', { a: 'ü'.repeat(200) }), { a: 'ü'.repeat(200) })
+    assert.equal((await session.send<{ data: string }>('Big')).data.length, 200_000)
+    await assert.rejects(session.send('Fail'), /no such thing/)
+    const event = session.once<{ n: number }>('Page.thing')
+    await session.send('Event')
+    assert.deepEqual(await event, { n: 1 })
+    session.close()
+    await assert.rejects(session.send('Echo'), /closed/)
+    const small = await openSession(port, '/devtools/page/1', 1000, 50_000)
+    await assert.rejects(small.send('Big'), /too large/)
+    // Nothing answering: an error in time, not a wait.
+    await assert.rejects(getJson(1, '/json/list', 500))
+  } finally {
+    server.closeAllConnections()
+    server.close()
+  }
+})

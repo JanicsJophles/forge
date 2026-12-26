@@ -16,6 +16,7 @@ import { ClaudeStreamParser, type ClaudeOutcome } from './claude-stream.js'
 import { createWorkspace, finishWorkspace, workspaceLayout, type RunnerTask } from './workspace.js'
 import { StallWatchdog, watchdogLimits, watchdogIntervalMs, type StallVerdict } from './watchdog.js'
 import { killTree, processTree, pidsWithCwdIn, survivors, type Proc } from './proctree.js'
+import { liveLaunch, startLive } from '../live/index.js'
 
 // Active process handles keyed by taskId for SIGTERM support
 const activeProcs = new Map<string, ReturnType<typeof spawn>>()
@@ -127,13 +128,16 @@ export async function runTask(task: RunnerTask, emitter: EventEmitter, atlasToke
     {
       cwd: task.repo,
       ...identity,
-      env: { ...identity.env, ...atlas.env },
+      // The live view's addition comes first so nothing it sets can replace the task's own pass.
+      env: { ...identity.env, ...liveLaunch(identity, atlasToken), ...atlas.env },
       // Own process group, so the agent never shares the runner's group when its tree is signalled.
       detached: true,
     }
   )
 
   activeProcs.set(task.id, proc)
+  // Pictures of the browser the agent tests in, for its page in Atlas. Off unless the runner is set up for it.
+  const live = startLive(proc.pid, atlasToken)
   let settled = false
   proc.stdin.on('error', () => { /* early process exit is handled below */ })
   proc.stdin.end(provider === 'codex' ? task.prompt : undefined)
@@ -213,6 +217,7 @@ export async function runTask(task: RunnerTask, emitter: EventEmitter, atlasToke
     if (settled) return
     settled = true
     clearInterval(watchdogTimer)
+    live.stop()
     // Final flush before wrapping up
     if (flushTimer) clearInterval(flushTimer)
     if (claudeStream) buffer += claudeStream.end() + outcomeLine(claudeStream.outcome)
@@ -271,6 +276,7 @@ export async function runTask(task: RunnerTask, emitter: EventEmitter, atlasToke
     if (settled) return
     settled = true
     clearInterval(watchdogTimer)
+    live.stop()
     if (flushTimer) clearInterval(flushTimer)
     if (claudeStream) buffer += claudeStream.end()
     flush(true)
