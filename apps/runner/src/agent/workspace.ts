@@ -2,7 +2,7 @@ import { lstatSync, readdirSync } from 'node:fs'
 import { join } from 'node:path'
 import type { AgentTask, RunRequest } from '@forge/shared'
 import { config } from '../config.js'
-import { execAsAgent, gitAsync, type RunOpts } from './git.js'
+import { containsCommit, execAsAgent, fetchBranch, gitAsync, type RunOpts } from './git.js'
 import { isPlainAbsolutePath, resolveAllowedRepo } from './repo-path.js'
 
 // Per-task workspaces: one forge-owned bare mirror per repo (<root>/.mirrors/<repo>) and one git worktree per
@@ -14,9 +14,16 @@ export interface WorkspaceRequest {
   base: string
 }
 /** A task that may run in its own worktree; repo is then that worktree's path and branch its topic. */
-export type RunnerTask = AgentTask & { workspace?: WorkspaceRequest; stallMinutes?: number; exitGraceMinutes?: number }
+export type RunnerTask = AgentTask & {
+  workspace?: WorkspaceRequest
+  checkout?: { base?: string; branch?: string }
+  stallMinutes?: number
+  exitGraceMinutes?: number
+}
 /** POST /tasks body: `repo` (an existing clone's path) or `workspace`; with workspace, `branch` names the topic. */
-export type TaskRequest = Omit<RunRequest, 'repo'> & { repo?: string; workspace?: unknown; stallMinutes?: unknown; exitGraceMinutes?: unknown }
+export type TaskRequest = Omit<RunRequest, 'repo'> & {
+  repo?: string; workspace?: unknown; baseBranch?: unknown; stallMinutes?: unknown; exitGraceMinutes?: unknown
+}
 
 export interface WorkspaceLayout {
   root: string
@@ -96,9 +103,9 @@ export function taskWorkspacePath(layout: WorkspaceLayout, taskId: string): stri
 }
 
 // One lock per repo: mirror creation, fetch, worktree add and remove all write the mirror's refs and
-// worktree list. The runner is a single process, so an in-process promise chain is enough.
+// worktree list. Existing copies also serialize checkout preparation by absolute path.
 const locks = new Map<string, Promise<unknown>>()
-function withRepoLock<T>(repo: string, fn: () => Promise<T>): Promise<T> {
+export function withRepoLock<T>(repo: string, fn: () => Promise<T>): Promise<T> {
   const prev = locks.get(repo) ?? Promise.resolve()
   const next = prev.catch(() => undefined).then(fn)
   const tail = next.catch(() => undefined)
@@ -143,7 +150,6 @@ async function ensureMirror(layout: WorkspaceLayout, repo: string, opts: RunOpts
     await gitAsync(['init', '--quiet', '--bare', '--', mirror], mirrors, opts)
     await gitAsync(['remote', 'add', '--', 'origin', url], mirror, opts)
   }
-  await gitAsync(['fetch', '--quiet', '--prune', 'origin'], mirror, opts)
   return mirror
 }
 
@@ -160,8 +166,15 @@ export function createWorkspace(layout: WorkspaceLayout, taskId: string, spec: W
       throw new Error(`${existing} task worktrees exist under ${tasks} (limit ${layout.maxTasks}); review or prune kept ones first`)
     }
     const mirror = await ensureMirror(layout, spec.repo, opts)
+    const tip = await fetchBranch(mirror, spec.base, opts, true)
     const path = taskWorkspacePath(layout, taskId)
-    await gitAsync(['worktree', 'add', '--quiet', '--no-track', '-b', topic, path, `refs/remotes/origin/${spec.base}`], mirror, opts)
+    await gitAsync(['worktree', 'add', '--quiet', '--no-track', '-b', topic, path, tip], mirror, opts)
+    if (await gitAsync(['symbolic-ref', '--quiet', 'HEAD'], path, opts).catch(() => '') !== `refs/heads/${topic}`) {
+      throw new Error(`the copy is on the wrong branch for ${JSON.stringify(topic)}`)
+    }
+    if (!await containsCommit(path, tip, 'HEAD', opts)) {
+      throw new Error(`the copy could not be verified against the latest commit on branch ${JSON.stringify(spec.base)}`)
+    }
     return path
   })
 }

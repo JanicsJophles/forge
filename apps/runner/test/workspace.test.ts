@@ -83,6 +83,20 @@ test('two tasks on the same repo at once get separate worktrees from the same mi
   assert.match(worktrees, /par-b/)
 })
 
+test('a cached base branch cannot start a new worktree after it disappears upstream', async () => {
+  const seed = join(base, 'seed')
+  const spec = { repo: 'app', base: 'z-release' }
+  git(seed, 'switch', '-qc', spec.base)
+  commitIn(seed, 'release.txt')
+  const tip = git(seed, 'rev-parse', 'HEAD')
+  git(seed, 'push', '-q', 'origin', `HEAD:refs/heads/${spec.base}`)
+  const path = await ws.createWorkspace(layout, 'release-one', spec, 'forge/release-one', me)
+  assert.equal(git(path, 'rev-parse', 'HEAD'), tip)
+  git(seed, 'push', '-q', 'origin', '--delete', spec.base)
+  await assert.rejects(ws.createWorkspace(layout, 'release-two', spec, 'forge/release-two', me), /fetch failed/)
+  assert.equal(existsSync(join(root, '.tasks', 'release-two')), false)
+})
+
 test('cleanup removes only worktrees with nothing to lose', async () => {
   const spec = { repo: 'app', base: 'main' }
   const mirror = join(root, '.mirrors', 'app')

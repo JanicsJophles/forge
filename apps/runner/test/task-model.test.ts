@@ -1,7 +1,7 @@
 import { test } from 'node:test'
 import assert from 'node:assert/strict'
 import { execFileSync } from 'node:child_process'
-import { chmod, mkdir, mkdtemp, readFile, realpath, rm, writeFile } from 'node:fs/promises'
+import { chmod, mkdtemp, readFile, realpath, rm, writeFile } from 'node:fs/promises'
 import { tmpdir, userInfo } from 'node:os'
 import path from 'node:path'
 import type { AddressInfo } from 'node:net'
@@ -12,9 +12,10 @@ test('a task runs on the model that was picked, keeps it, and refuses one the ru
   const repo = path.join(dir, 'repo')
   const argv = path.join(dir, 'argv')
   const fake = path.join(dir, 'claude')
-  await mkdir(repo)
-  execFileSync('git', ['init', '-q', '-b', 'main', repo])
-  execFileSync('git', ['-C', repo, '-c', 'user.name=t', '-c', 'user.email=t@t', 'commit', '-q', '--allow-empty', '-m', 'first'])
+  const upstream = path.join(dir, 'upstream')
+  execFileSync('git', ['init', '-q', '-b', 'main', upstream])
+  execFileSync('git', ['-C', upstream, '-c', 'user.name=t', '-c', 'user.email=t@t', 'commit', '-q', '--allow-empty', '-m', 'first'])
+  execFileSync('git', ['clone', '-q', upstream, repo])
   await writeFile(fake, `#!/bin/sh\nprintf '%s\\n' "$@" > '${argv}'\necho '{"type":"result","subtype":"success","result":"done","is_error":false}'\n`)
   await chmod(fake, 0o755)
   Object.assign(process.env, {

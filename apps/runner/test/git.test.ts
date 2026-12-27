@@ -11,7 +11,7 @@ const root = join(base, 'repos')
 const repo = join(root, 'app')
 mkdirSync(repo, { recursive: true })
 process.env.ALLOWED_REPO_PATHS = root
-const { gitCommit, gitPull, getCurrentBranch } = await import('../src/agent/git.js')
+const { gitCommit, prepareCheckout, getCurrentBranch } = await import('../src/agent/git.js')
 const me = { uid: process.getuid?.() ?? 1000, gid: process.getgid?.() ?? 1000 }
 
 const g = (...args: string[]) => execFileSync('git', ['-c', 'user.name=t', '-c', 'user.email=t@t', ...args], { cwd: repo })
@@ -36,20 +36,20 @@ test('git refuses to run as root', () => {
 })
 
 test('the ownership pass refuses a path outside ALLOWED_REPO_PATHS', async () => {
-  await assert.rejects(gitPull(join(root, '..'), me), /ALLOWED_REPO_PATHS/)
-  await assert.rejects(gitPull(`${repo}$(id)`, me), /ALLOWED_REPO_PATHS/)
+  await assert.rejects(prepareCheckout(join(root, '..'), {}, me), /ALLOWED_REPO_PATHS/)
+  await assert.rejects(prepareCheckout(`${repo}$(id)`, {}, me), /ALLOWED_REPO_PATHS/)
 })
 
-test('a pull brings the clone up to date', { skip: me.uid === 0 }, async () => {
+test('checkout preparation brings the clone up to date', { skip: me.uid === 0 }, async () => {
   const clone = join(root, 'clone')
   execFileSync('git', ['clone', '-q', repo, clone])
   writeFileSync(join(repo, 'a.txt'), 'three\n')
   g('commit', '-qam', 'three')
-  assert.equal(await gitPull(clone, me), undefined)
+  assert.equal(await prepareCheckout(clone, {}, me), 'main')
   assert.equal(execFileSync('git', ['log', '-1', '--format=%s'], { cwd: clone, encoding: 'utf8' }).trim(), 'three')
 })
 
-test('a connection that never answers does not freeze the runner, and the pull ends by itself', { skip: me.uid === 0 }, async () => {
+test('a connection that never answers does not freeze the runner, and the fetch ends by itself', { skip: me.uid === 0 }, async () => {
   // Takes the call and says nothing, as GitHub did on Dec 25.
   const open: Socket[] = []
   const silent = createServer((socket) => void open.push(socket.on('error', () => {})))
@@ -60,7 +60,7 @@ test('a connection that never answers does not freeze the runner, and the pull e
   let beats = 0
   const heart = setInterval(() => beats++, 50)
   try {
-    assert.match((await gitPull(clone, { ...me, timeout: 1_000 })) ?? '', /no answer for 1 seconds/)
+    await assert.rejects(prepareCheckout(clone, { base: 'main' }, { ...me, timeout: 1_000 }), /fetch failed/)
     assert.ok(beats >= 10, `the runner answered ${beats} times meanwhile`)
   } finally {
     clearInterval(heart)

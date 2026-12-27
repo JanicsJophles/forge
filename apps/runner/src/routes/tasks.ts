@@ -3,9 +3,9 @@ import { v4 as uuidv4 } from 'uuid'
 import { config } from '../config.js'
 import { resolveAllowedRepo } from '../agent/repo-path.js'
 import { atlasUrl, taskToken } from '../agent/atlas.js'
-import { CLAUDE_MODELS, executionIdentity, modelProblem } from '../agent/provider.js'
+import { CLAUDE_MODELS, modelProblem } from '../agent/provider.js'
 import {
-  isAllowedTopic, taskWorkspacePath, validateWorkspace, workspaceLayout, workspaceTopic,
+  isAllowedTopic, isRefName, taskWorkspacePath, validateWorkspace, workspaceLayout, workspaceTopic,
   type RunnerTask, type TaskRequest, type WorkspaceRequest,
 } from '../agent/workspace.js'
 import {
@@ -19,7 +19,6 @@ import {
 import { createEmitter, getEmitter } from '../agent/stream.js'
 import { runTask, killTask, CANCELLED_BY_REQUEST } from '../agent/runner.js'
 import { invalidWatchdogOverride } from '../agent/watchdog.js'
-import { getCurrentBranch } from '../agent/git.js'
 import { db } from '../db/schema.js'
 import { readTaskProjection, readTaskStatusList, readTaskPreviewList } from '../db/task-projection.js'
 
@@ -101,21 +100,18 @@ tasksRouter.post('/', (req: Request, res: Response) => {
       return
     }
     repo = resolved
+    for (const name of ['branch', 'baseBranch'] as const) {
+      if (body[name] !== undefined && !isRefName(body[name])) {
+        res.status(400).json({ error: `${name} must be a branch name` })
+        return
+      }
+    }
+    branch = body.branch ?? (typeof body.baseBranch === 'string' ? body.baseBranch : '')
   }
 
   if (countActiveTasks() >= config.maxConcurrentTasks) {
     res.status(429).json({ error: 'max concurrent tasks reached' })
     return
-  }
-
-  if (!workspace) {
-    try {
-      // git reads the clone's own .git/config, which agents write: run it as the agent account, never as root.
-      branch = body.branch ?? getCurrentBranch(repo, executionIdentity(config.claudeRunUser))
-    } catch (err: any) {
-      res.status(400).json({ error: `could not determine branch: ${err.message}` })
-      return
-    }
   }
 
   const task: RunnerTask = {
@@ -129,7 +125,9 @@ tasksRouter.post('/', (req: Request, res: Response) => {
     status: 'queued',
     log: '',
     createdAt: new Date().toISOString(),
-    ...(workspace ? { workspace } : {}),
+    ...(workspace ? { workspace } : { checkout: {
+      base: typeof body.baseBranch === 'string' ? body.baseBranch : undefined, branch: body.branch,
+    } }),
     ...(typeof body.stallMinutes === 'number' ? { stallMinutes: body.stallMinutes } : {}),
     ...(typeof body.exitGraceMinutes === 'number' ? { exitGraceMinutes: body.exitGraceMinutes } : {}),
   }

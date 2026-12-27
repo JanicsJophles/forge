@@ -2,7 +2,7 @@ import { test, before } from 'node:test'
 import assert from 'node:assert/strict'
 import { EventEmitter } from 'node:events'
 import { execFileSync } from 'node:child_process'
-import { chmod, mkdtemp, readFile, writeFile, mkdir, realpath } from 'node:fs/promises'
+import { chmod, mkdtemp, readFile, writeFile, realpath } from 'node:fs/promises'
 import { tmpdir, userInfo } from 'node:os'
 import path from 'node:path'
 
@@ -46,8 +46,10 @@ before(async () => {
   if (asRoot) return
   dir = await realpath(await mkdtemp(path.join(tmpdir(), 'forge-runner-watchdog-')))
   repo = path.join(dir, 'repo')
-  await mkdir(repo)
-  execFileSync('git', ['init', '-q', repo])
+  const upstream = path.join(dir, 'upstream')
+  execFileSync('git', ['init', '-q', '-b', 'main', upstream])
+  execFileSync('git', ['-C', upstream, '-c', 'user.name=t', '-c', 'user.email=t@t', 'commit', '-q', '--allow-empty', '-m', 'first'])
+  execFileSync('git', ['clone', '-q', upstream, repo])
   const fake = path.join(dir, 'fake-claude')
   await writeFile(fake, FAKE_CLAUDE)
   await chmod(fake, 0o755)

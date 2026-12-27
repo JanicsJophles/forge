@@ -8,19 +8,22 @@ import {
   appendLog,
   setErrorMessage,
   setCommitSha,
+  setTaskBranch,
 } from '../db/queries.js'
 import { removeEmitter, makeEvent } from './stream.js'
-import { gitPull, gitCommit } from './git.js'
+import { COPY_IN_USE, checkoutFailure, gitCommit, prepareCheckout } from './git.js'
 import { atlasLaunch, tokenMasker } from './atlas.js'
 import { providerCommand, executionIdentity, checkCodexLogin } from './provider.js'
 import { ClaudeStreamParser, type ClaudeOutcome, failureReason } from './claude-stream.js'
-import { createWorkspace, finishWorkspace, workspaceLayout, type RunnerTask } from './workspace.js'
+import { createWorkspace, finishWorkspace, withRepoLock, workspaceLayout, type RunnerTask } from './workspace.js'
 import { StallWatchdog, watchdogLimits, watchdogIntervalMs, type StallVerdict } from './watchdog.js'
 import { killTree, processTree, pidsWithCwdIn, survivors, type Proc } from './proctree.js'
 import { liveLaunch, startLive } from '../live/index.js'
 
 // Active process handles keyed by taskId for SIGTERM support
 const activeProcs = new Map<string, ReturnType<typeof spawn>>()
+// A task holds its copy through cleanup. Per-task workspaces can be removed during cleanup.
+const checkoutsInUse = new Map<string, { users: number; exclusive: boolean }>()
 /** Atlas shows a task that ends with this reason as cancelled, not as failed (its gateway compares the words). */
 export const CANCELLED_BY_REQUEST = 'cancelled by request'
 const cancelled = new Set<string>()
@@ -85,28 +88,42 @@ export async function runTask(task: RunnerTask, emitter: EventEmitter, atlasToke
       log(`[forge] workspace kept at ${task.repo} (cleanup failed: ${err.message})\n`)
     }
   }
-  // --- prepare the checkout: a fresh worktree for workspace tasks, otherwise pull the existing clone ---
-  try {
-    if (task.workspace) {
-      await createWorkspace(workspaceLayout, task.id, task.workspace, task.branch, identity)
-      log(`[forge] workspace ready: ${task.repo} on ${task.branch} from origin/${task.workspace.base}\n`)
-    } else {
-      const problem = await gitPull(task.repo, identity)
-      log(problem ? `[forge] starting on the clone as it is: ${problem}\n` : `[forge] git pull completed\n`)
+  async function failCheckout(problem: unknown) {
+    const message = await checkoutFailure(task.repo, problem, identity)
+    if (getTask(task.id)?.status === 'queued') {
+      appendLog(task.id, `${message}\n`)
+      setErrorMessage(task.id, message)
+      updateTaskStatus(task.id, 'failed')
+      emitter.emit('event', makeEvent('error', message))
     }
-  } catch (err: any) {
-    const what = task.workspace ? 'workspace setup' : 'git pull'
-    log(`[forge] ${what} failed: ${err.message}\n`)
-    setErrorMessage(task.id, `${what} failed: ${err.message}`)
-    updateTaskStatus(task.id, 'failed')
-    emitter.emit('event', makeEvent('error', `${what} failed`))
     emitter.emit('done')
     removeEmitter(task.id)
+  }
+  function releaseCheckout() {
+    const use = checkoutsInUse.get(task.repo)!
+    if (--use.users === 0) checkoutsInUse.delete(task.repo)
+  }
+  try {
+    await withRepoLock(task.repo, async () => {
+      const use = checkoutsInUse.get(task.repo)
+      if (use && (use.exclusive || task.workspace)) throw new Error(COPY_IN_USE)
+      if (task.workspace) {
+        await createWorkspace(workspaceLayout, task.id, task.workspace, task.branch, identity)
+        log(`[forge] workspace ready: ${task.repo} on ${task.branch} from origin/${task.workspace.base}\n`)
+      } else {
+        const branch = await prepareCheckout(task.repo, task.checkout ?? {}, identity, !!use)
+        setTaskBranch(task.id, branch)
+        log(`[forge] checkout ready on ${branch}\n`)
+      }
+      checkoutsInUse.set(task.repo, { users: (checkoutsInUse.get(task.repo)?.users ?? 0) + 1, exclusive: !!task.workspace })
+    })
+  } catch (err) {
+    await failCheckout(err)
     return
   }
   // A cancellation may also arrive while the checkout is prepared.
   if (getTask(task.id)?.status !== 'queued') {
-    await releaseWorkspace()
+    try { await releaseWorkspace() } finally { releaseCheckout() }
     emitter.emit('event', makeEvent('error', 'Task cancelled before launch'))
     emitter.emit('done')
     removeEmitter(task.id)
@@ -267,8 +284,12 @@ export async function runTask(task: RunnerTask, emitter: EventEmitter, atlasToke
       emitter.emit('event', makeEvent('error', errMsg))
     }
 
-    await reapLeftovers()
-    await releaseWorkspace()
+    try {
+      await reapLeftovers()
+      await releaseWorkspace()
+    } finally {
+      releaseCheckout()
+    }
     emitter.emit('done')
     removeEmitter(task.id)
   })
@@ -289,6 +310,7 @@ export async function runTask(task: RunnerTask, emitter: EventEmitter, atlasToke
     updateTaskStatus(task.id, 'failed')
     emitter.emit('event', makeEvent('error', errMsg))
     void releaseWorkspace().finally(() => {
+      releaseCheckout()
       emitter.emit('done')
       removeEmitter(task.id)
     })

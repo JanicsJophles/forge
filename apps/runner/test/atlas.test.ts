@@ -2,7 +2,7 @@ import { test, before } from 'node:test'
 import assert from 'node:assert/strict'
 import { EventEmitter } from 'node:events'
 import { execFileSync } from 'node:child_process'
-import { chmod, mkdir, mkdtemp, readFile, realpath, unlink, writeFile } from 'node:fs/promises'
+import { chmod, mkdtemp, readFile, realpath, unlink, writeFile } from 'node:fs/promises'
 import type { AddressInfo } from 'node:net'
 import { tmpdir, userInfo } from 'node:os'
 import path from 'node:path'
@@ -70,7 +70,10 @@ before(async () => {
   if (asRoot) return
   const dir = await realpath(await mkdtemp(path.join(tmpdir(), 'forge-atlas-test-')))
   repo = path.join(dir, 'repo'); out = path.join(dir, 'out.jsonl')
-  await mkdir(repo); execFileSync('git', ['init', '-q', '-b', 'main', repo])
+  const upstream = path.join(dir, 'upstream')
+  execFileSync('git', ['init', '-q', '-b', 'main', upstream])
+  execFileSync('git', ['-C', upstream, '-c', 'user.name=t', '-c', 'user.email=t@t', 'commit', '-q', '--allow-empty', '-m', 'first'])
+  execFileSync('git', ['clone', '-q', upstream, repo])
   for (const name of ['fake-claude', 'codex']) { await writeFile(path.join(dir, name), FAKE); await chmod(path.join(dir, name), 0o755) }
   Object.assign(process.env, {
     DATA_DIR: path.join(dir, 'data'), ALLOWED_REPO_PATHS: dir, CLAUDE_RUN_USER: userInfo().username, CODEX_RUN_USER: userInfo().username,

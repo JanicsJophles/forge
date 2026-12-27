@@ -42,7 +42,7 @@ forge/
 - **500ms flush buffer** — avoids hammering SSE/DB on every stdout chunk
 - **No queue** — returns 429 when MAX_CONCURRENT_TASKS is reached
 - **Repo allowlist** — ALLOWED_REPO_PATHS prevents arbitrary filesystem access
-- **git pull before run** — auto-pulls if upstream is configured, no-op otherwise
+- **Verify the checkout before launch** — fetch from origin, verify the requested branch, and check the fetched tip for base, default, and shared checkouts
 - **git add -u on commit** — only stages tracked file modifications, not untracked files
 
 ## API routes

@@ -96,6 +96,10 @@ export function setCommitSha(id: string, sha: string): void {
   db.prepare(`UPDATE tasks SET commit_sha = ? WHERE id = ?`).run(sha, id)
 }
 
+export function setTaskBranch(id: string, branch: string): void {
+  db.prepare('UPDATE tasks SET branch = ? WHERE id = ?').run(branch, id)
+}
+
 export function countActiveTasks(): number {
   const row = db.prepare(
     `SELECT COUNT(*) as count FROM tasks WHERE status IN ('queued', 'running')`
