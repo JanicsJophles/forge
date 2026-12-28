@@ -12,7 +12,7 @@ import {
 } from '../db/queries.js'
 import { removeEmitter, makeEvent } from './stream.js'
 import { COPY_IN_USE, checkoutFailure, gitCommit, prepareCheckout } from './git.js'
-import { atlasLaunch, tokenMasker } from './atlas.js'
+import { type AtlasCredentials, atlasLaunch, mediaToken, tokenMasker } from './atlas.js'
 import { providerCommand, executionIdentity, checkCodexLogin } from './provider.js'
 import { ClaudeStreamParser, type ClaudeOutcome, failureReason } from './claude-stream.js'
 import { createWorkspace, finishWorkspace, withRepoLock, workspaceLayout, type RunnerTask } from './workspace.js'
@@ -49,8 +49,8 @@ export function countActiveProcs(): number {
   return activeProcs.size
 }
 
-/** `atlasToken` is the task's pass to the Atlas gateway, passed beside the task so it is never stored with it. */
-export async function runTask(task: RunnerTask, emitter: EventEmitter, atlasToken?: string): Promise<void> {
+/** Credentials travel beside the task so they are never stored with it. */
+export async function runTask(task: RunnerTask, emitter: EventEmitter, credentials: AtlasCredentials = {}): Promise<void> {
   const provider = task.provider ?? 'claude'
   let identity: ReturnType<typeof executionIdentity>
   try {
@@ -138,7 +138,8 @@ export async function runTask(task: RunnerTask, emitter: EventEmitter, atlasToke
   emitter.emit('event', makeEvent('log', startMsg))
 
   const command = providerCommand(provider, task.model)
-  const atlas = atlasLaunch(provider, atlasToken)
+  const atlas = atlasLaunch(provider, credentials)
+  const media = mediaToken(atlas.env)
   log(atlas.args.length ? '[forge] Atlas tools: on\n' : '[forge] Atlas tools: off (no task token)\n')
   const proc = spawn(
     command.command,
@@ -147,7 +148,7 @@ export async function runTask(task: RunnerTask, emitter: EventEmitter, atlasToke
       cwd: task.repo,
       ...identity,
       // The live view's addition comes first so nothing it sets can replace the task's own pass.
-      env: { ...identity.env, ...liveLaunch(identity, atlasToken), ...atlas.env },
+      env: { ...identity.env, ...liveLaunch(identity, media), ...atlas.env },
       // Own process group, so the agent never shares the runner's group when its tree is signalled.
       detached: true,
     }
@@ -155,7 +156,7 @@ export async function runTask(task: RunnerTask, emitter: EventEmitter, atlasToke
 
   activeProcs.set(task.id, proc)
   // Pictures of the browser the agent tests in, for its page in Atlas. Off unless the runner is set up for it.
-  const live = startLive(proc.pid, atlasToken, process.env, undefined, [identity.env.HOME, os.homedir()].filter((home): home is string => !!home))
+  const live = startLive(proc.pid, media, process.env, undefined, [identity.env.HOME, os.homedir()].filter((home): home is string => !!home))
   let settled = false
   proc.stdin.on('error', () => { /* early process exit is handled below */ })
   proc.stdin.end(provider === 'codex' ? task.prompt : undefined)
@@ -169,10 +170,17 @@ export async function runTask(task: RunnerTask, emitter: EventEmitter, atlasToke
   const MAX_CAPTURE_LOG = 256 * 1024 // 256KB
   let fullLog = ''
 
-  const mask = tokenMasker(atlasToken)
+  // Mask each stream before formatting stderr or interleaving the two streams.
+  function streamMasker() {
+    const maskToken = tokenMasker(credentials.token)
+    const maskPass = tokenMasker(credentials.pass)
+    return (text: string, last = false) => maskPass(maskToken(text, last), last)
+  }
+  const stdoutMask = streamMasker()
+  const stderrMask = streamMasker()
   function flush(last = false) {
     if (!buffer && !last) return
-    const chunk = mask(buffer, last)
+    const chunk = last ? buffer + stdoutMask('', true) + stderrMask('', true) : buffer
     buffer = ''
     if (!chunk) return
     if (fullLog.length < MAX_CAPTURE_LOG) {
@@ -221,13 +229,13 @@ export async function runTask(task: RunnerTask, emitter: EventEmitter, atlasToke
   proc.stdout.on('data', (data: Buffer | string) => {
     watchdog.output()
     const before = claudeStream?.outcome
-    buffer += claudeStream ? claudeStream.push(String(data)) : data.toString()
+    buffer += stdoutMask(claudeStream ? claudeStream.push(String(data)) : data.toString())
     if (claudeStream && claudeStream.outcome !== before) watchdog.result()
   })
 
   proc.stderr.on('data', (data: Buffer) => {
     watchdog.output()
-    const text = data.toString().split('\n').map(l => l ? `[stderr] ${l}` : '').join('\n')
+    const text = stderrMask(data.toString()).split('\n').map(l => l ? `[stderr] ${l}` : '').join('\n')
     buffer += text
   })
 
@@ -238,7 +246,7 @@ export async function runTask(task: RunnerTask, emitter: EventEmitter, atlasToke
     void live.stop()
     // Final flush before wrapping up
     if (flushTimer) clearInterval(flushTimer)
-    if (claudeStream) buffer += claudeStream.end() + outcomeLine(claudeStream.outcome)
+    if (claudeStream) buffer += stdoutMask(claudeStream.end()) + outcomeLine(claudeStream.outcome)
     flush(true)
 
     activeProcs.delete(task.id)
@@ -300,7 +308,7 @@ export async function runTask(task: RunnerTask, emitter: EventEmitter, atlasToke
     clearInterval(watchdogTimer)
     void live.stop()
     if (flushTimer) clearInterval(flushTimer)
-    if (claudeStream) buffer += claudeStream.end()
+    if (claudeStream) buffer += stdoutMask(claudeStream.end())
     flush(true)
     activeProcs.delete(task.id)
 

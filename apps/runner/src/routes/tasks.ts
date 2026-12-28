@@ -2,7 +2,7 @@ import { Router, Request, Response } from 'express'
 import { v4 as uuidv4 } from 'uuid'
 import { config } from '../config.js'
 import { resolveAllowedRepo } from '../agent/repo-path.js'
-import { atlasUrl, taskToken } from '../agent/atlas.js'
+import { atlasUrl, picturePass, taskToken } from '../agent/atlas.js'
 import { CLAUDE_MODELS, modelProblem } from '../agent/provider.js'
 import {
   isAllowedTopic, isRefName, taskWorkspacePath, validateWorkspace, workspaceLayout, workspaceTopic,
@@ -26,13 +26,13 @@ export const tasksRouter = Router()
 // Versioned contract, not a claim that either CLI is authenticated.
 tasksRouter.get('/capabilities', (_req, res) => {
   res.json({ providerSelectionVersion: 1, providers: ['claude', 'codex'], models: { claude: CLAUDE_MODELS },
-    // The gateway sends a task token only to a runner that says it can use one.
-    ...(atlasUrl() ? { atlasMcp: 1 } : {}) })
+    // The gateway sends credentials only to a runner that says it can use one.
+    ...(atlasUrl() ? { atlasMcp: 1, atlasPictures: 1 } : {}) })
 })
 
 // POST /tasks — create and kick off a task
 tasksRouter.post('/', (req: Request, res: Response) => {
-  const body = (req.body ?? {}) as TaskRequest
+  const body = (req.body ?? {}) as TaskRequest & { atlasMcp?: unknown; atlasPictures?: unknown }
 
   if (body.provider !== undefined && body.provider !== 'claude' && body.provider !== 'codex') {
     res.status(400).json({ error: 'provider must be claude or codex' })
@@ -65,8 +65,14 @@ tasksRouter.post('/', (req: Request, res: Response) => {
   }
 
   let atlasToken: string | undefined
-  try { atlasToken = taskToken((body as { atlasMcp?: unknown }).atlasMcp) } catch {
+  try { atlasToken = taskToken(body.atlasMcp) } catch {
     res.status(400).json({ error: 'atlasMcp is not valid' })
+    return
+  }
+
+  let pass: string | undefined
+  try { pass = picturePass(body.atlasPictures) } catch {
+    res.status(400).json({ error: 'atlasPictures is not valid' })
     return
   }
 
@@ -137,7 +143,7 @@ tasksRouter.post('/', (req: Request, res: Response) => {
   const emitter = createEmitter(task.id)
 
   // Run async — do not await here
-  runTask(task, emitter, atlasToken).catch((err) => {
+  runTask(task, emitter, { token: atlasToken, pass }).catch((err) => {
     console.error('[runner] uncaught error in runTask', err)
   })
 

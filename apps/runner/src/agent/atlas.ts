@@ -9,6 +9,8 @@ import type { AgentProvider } from '@forge/shared'
  * task row, the log or a file.
  */
 export const TOKEN_ENV = 'ATLAS_TASK_TOKEN'
+export const PICTURE_ENV = 'ATLAS_PICTURE_PASS'
+const PICTURE_PASS = /^apic_[A-Za-z0-9_-]{1,440}\.[A-Za-z0-9_-]{43}$/
 const TOKEN = /^atask_[A-Za-z0-9_-]{1,440}\.[A-Za-z0-9_-]{43}$/
 
 /** The gateway's MCP endpoint, or null when this runner has none set up. */
@@ -29,6 +31,16 @@ export function taskToken(atlasMcp: unknown): string | undefined {
   return token
 }
 
+export function picturePass(atlasPictures: unknown): string | undefined {
+  if (atlasPictures === undefined) return undefined
+  if (!atlasPictures || typeof atlasPictures !== 'object' || !('pass' in atlasPictures) || Object.keys(atlasPictures).length !== 1) {
+    throw new Error('atlasPictures is not valid')
+  }
+  const { pass } = atlasPictures
+  if (typeof pass !== 'string' || !PICTURE_PASS.test(pass)) throw new Error('atlasPictures is not valid')
+  return pass
+}
+
 let claudeConfig: { url: string; file: string } | null = null
 /** One config file for every Claude task. It holds the variable's name, which Claude fills in, not a token. */
 function claudeConfigFile(url: string): string {
@@ -42,15 +54,26 @@ function claudeConfigFile(url: string): string {
   return file
 }
 
+export interface AtlasCredentials {
+  token?: string
+  pass?: string
+}
+
 /** What to add to the agent's launch so it can use the Atlas tools: arguments that go first, and its environment. */
-export function atlasLaunch(provider: AgentProvider, token: string | undefined, url = atlasUrl()): { args: string[]; env: Record<string, string> } {
-  if (!token || !url) return { args: [], env: {} }
+export function atlasLaunch(provider: AgentProvider, { token, pass }: AtlasCredentials, url = atlasUrl()): { args: string[]; env: Record<string, string> } {
+  const env: Record<string, string> = {}
+  if (url && pass) env[PICTURE_ENV] = pass
+  if (!token || !url) return { args: [], env }
   return {
-    env: { [TOKEN_ENV]: token },
+    env: { ...env, [TOKEN_ENV]: token },
     args: provider === 'claude'
       ? ['--mcp-config', claudeConfigFile(url)]
       : ['-c', `mcp_servers.atlas.url=${JSON.stringify(url)}`, '-c', `mcp_servers.atlas.bearer_token_env_var=${JSON.stringify(TOKEN_ENV)}`],
   }
+}
+
+export function mediaToken(env: Record<string, string>): string | undefined {
+  return env[TOKEN_ENV] ?? env[PICTURE_ENV]
 }
 
 /**

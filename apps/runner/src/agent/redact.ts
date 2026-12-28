@@ -7,7 +7,7 @@
 const MASK = '***'
 
 // Names whose values are secrets: FOO_TOKEN, DB_PASSWORD, API_KEY, GH_PAT, --api-key, X-Auth-Token, ...
-const SECRET_NAME = /token|secret|passw|pwd|credential|api[_-]?key|access[_-]?key|private[_-]?key|(^|[_-])key($|[_-])|(^|[_-])pat($|[_-])|(^|[_-])auth($|[_-])|authorization|auth[_-]?token|session|cookie|signature/i
+const SECRET_NAME = /token|secret|atlas_picture_pass|passw|pwd|credential|api[_-]?key|access[_-]?key|private[_-]?key|(^|[_-])key($|[_-])|(^|[_-])pat($|[_-])|(^|[_-])auth($|[_-])|authorization|auth[_-]?token|session|cookie|signature/i
 const SECRET_HEADER = /^(?:x-[a-z0-9-]*(?:key|token|secret|auth|pass|session|signature)[a-z0-9-]*|cookie|set-cookie|authorization|proxy-authorization|api-?key)$/i
 
 // A value: a quoted string (closing quote optional) or an unquoted run. Always matches at least one character.
@@ -21,6 +21,8 @@ type Rule = [RegExp, string | ((...m: string[]) => string)]
 const RULES: Rule[] = [
   // A private key block, to its END line or the end of the text. First, so no later rule breaks up its lines.
   [/-----BEGIN [A-Z0-9 ]{0,40}PRIVATE KEY(?: BLOCK)?-----[\s\S]*?(?:-----END [A-Z0-9 ]{0,40}PRIVATE KEY(?: BLOCK)?-----|$)/g, MASK],
+  // Mask both halves before other rules can separate the payload from its signature.
+  [/apic_[A-Za-z0-9_-]{1,440}\.[A-Za-z0-9_-]{43}/g, MASK],
   // NAME=value and --name=value where the name looks secret
   [new RegExp(String.raw`(^|[^A-Za-z0-9_-])(-{0,2}[A-Za-z_][A-Za-z0-9_-]{0,63})=${VALUE}`, 'g'),
     (whole, pre, name) => (SECRET_NAME.test(name) ? `${pre}${name}=${MASK}` : whole)],
