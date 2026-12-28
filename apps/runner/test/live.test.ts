@@ -214,6 +214,42 @@ test('pictures go to the gateway as the task, and stop when it keeps saying no',
   assert.ok(MAX_FRAME_BYTES <= 400 * 1024, 'a picture always fits what the gateway takes')
 })
 
+test('a gateway that says "later" gets the next picture and the recording', async t => {
+  t.mock.timers.enable({ apis: ['Date'], now: 1_000_000 })
+  let status = 503
+  let asked = 0
+  const post = (async () => {
+    asked++
+    return new Response(null, { status, headers: { 'retry-after': '2', 'x-record': '1' } })
+  }) as unknown as typeof fetch
+  const waits: number[] = []
+  const sender = gatewaySender('http://gw:3000', 'apic_pass.sig', post, async ms => { waits.push(ms); if (waits.length === 5) status = 201 })
+
+  // Many more than the five refusals that would end it, and never sooner than the gateway asked for.
+  for (let i = 0; i < 8; i++) {
+    await sender.live(jpeg(10))
+    await sender.live(jpeg(10))
+    t.mock.timers.tick(2_000)
+  }
+  assert.equal(asked, 8, 'one picture per wait')
+  status = 204
+  assert.deepEqual(await sender.live(jpeg(10)), { record: true })
+
+  // The recording exists once: it waits for the gateway, but not for ever.
+  status = 503
+  assert.equal(await sender.keep(jpeg(10), 'video/webm', 'Recording', 'recording'), false)
+  assert.deepEqual(waits, [2_000, 2_000, 2_000])
+  assert.equal(await sender.keep(jpeg(10), 'video/webm', 'Recording', 'recording'), true)
+  assert.equal(waits.length, 5)
+
+  // A real no still ends it.
+  status = 401
+  t.mock.timers.tick(60_000)
+  const before = asked
+  for (let i = 0; i < 9; i++) await sender.live(jpeg(10))
+  assert.equal(asked - before, 5)
+})
+
 test('the DevTools client reads a picture from a real WebSocket, and refuses one that is too large', async () => {
   const { getJson, openSession } = await import('../src/live/cdp.js')
   const { createHash } = await import('node:crypto')
