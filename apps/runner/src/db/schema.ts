@@ -48,7 +48,9 @@ if (!columns.some(c => c.name === 'provider')) {
 if (!columns.some(c => c.name === 'auto_commit')) {
   db.exec('ALTER TABLE tasks ADD COLUMN auto_commit INTEGER')
 }
-for (const column of ['workspace_repo', 'workspace_base', 'model']) {
+for (const column of ['workspace_repo', 'workspace_base', 'model', 'start_id', 'start_scope']) {
   if (!columns.some(c => c.name === column)) db.exec(`ALTER TABLE tasks ADD COLUMN ${column} TEXT`)
 }
+db.exec(`CREATE UNIQUE INDEX IF NOT EXISTS tasks_start ON tasks(start_scope, start_id)
+  WHERE start_id IS NOT NULL`)
 console.log(`[db] SQLite open: ${DB_PATH}`)

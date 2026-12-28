@@ -18,6 +18,8 @@ interface TaskRow {
   commit_sha: string | null
   workspace_repo: string | null
   workspace_base: string | null
+  start_id: string | null
+  start_scope: string | null
   model: string | null
 }
 
@@ -27,6 +29,8 @@ function rowToTask(row: TaskRow): AgentTask {
     model: row.model ?? undefined,
     autoCommit: row.auto_commit == null ? undefined : Boolean(row.auto_commit),
     id: row.id,
+    startId: row.start_id ?? undefined,
+    startScope: row.start_scope ?? undefined,
     repo: row.repo,
     branch: row.branch,
     prompt: row.prompt,
@@ -45,11 +49,13 @@ function rowToTask(row: TaskRow): AgentTask {
 export function insertTask(task: AgentTask): void {
   db.prepare(`
     INSERT INTO tasks (id, repo, branch, prompt, status, log, created_at, provider, auto_commit,
-      workspace_repo, workspace_base, model)
+      workspace_repo, workspace_base, model, start_id, start_scope)
     VALUES (@id, @repo, @branch, @prompt, @status, @log, @createdAt, @provider, @autoCommit,
-      @workspaceRepo, @workspaceBase, @model)
+      @workspaceRepo, @workspaceBase, @model, @startId, @startScope)
   `).run({
     id: task.id,
+    startId: task.startId ?? null,
+    startScope: task.startScope ?? null,
     provider: task.provider ?? 'claude',
     autoCommit: task.autoCommit == null ? null : Number(task.autoCommit),
     repo: task.repo,
@@ -106,3 +112,36 @@ export function countActiveTasks(): number {
   ).get() as { count: number }
   return row.count
 }
+
+export interface StartKey {
+  startScope: string
+  startId: string
+}
+
+export function findStartId(key: StartKey) {
+  return db.prepare('SELECT id FROM tasks WHERE start_scope = @startScope AND start_id = @startId')
+    .pluck().get(key) as string | undefined
+}
+
+function findStart(key: StartKey) {
+  return db.prepare(`SELECT id, COALESCE(workspace_repo, repo) AS repo, prompt
+    FROM tasks WHERE start_scope = @startScope AND start_id = @startId`)
+    .get(key) as Pick<TaskRow, 'id' | 'repo' | 'prompt'> | undefined
+}
+
+// Take the SQLite write lock before looking up a start, even across connections.
+// Only the request that inserted the row may launch the agent.
+export const admitTask = db.transaction((task: AgentTask, limit: number) => {
+  if (task.startId && task.startScope) {
+    const existing = findStart({ startScope: task.startScope, startId: task.startId })
+    if (existing) {
+      if (existing.repo !== (task.workspace?.repo ?? task.repo) || existing.prompt !== task.prompt) {
+        return { kind: 'conflict' } as const
+      }
+      return { kind: 'repeat', taskId: existing.id } as const
+    }
+  }
+  if (countActiveTasks() >= limit) return { kind: 'full' } as const
+  insertTask(task)
+  return { kind: 'created' } as const
+})

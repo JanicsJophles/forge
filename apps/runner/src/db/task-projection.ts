@@ -38,11 +38,11 @@ export function readTaskProjection(db: Database.Database, id: string, view: Task
 }
 
 /** Same last-20 ordering as /tasks, without loading prompts or logs into Node. */
-export function readTaskStatusList(db: Database.Database): Record<string, unknown>[] {
+export function readTaskStatusList(db: Database.Database, id?: string): Record<string, unknown>[] {
   const optional = optionalColumns(db)
   const rows = db.prepare(`SELECT id, repo, status, created_at AS createdAt,
     started_at AS startedAt, completed_at AS completedAt${optional}
-    FROM tasks ORDER BY created_at DESC LIMIT 20`).all() as Record<string, unknown>[]
+    FROM tasks ${id ? 'WHERE id = ?' : 'ORDER BY created_at DESC LIMIT 20'}`).all(id ? [id] : []) as Record<string, unknown>[]
   return rows.map(row => ({ ...row, read_projection_version: 1 }))
 }
 
@@ -52,14 +52,14 @@ const SETUP_END = `instr(substr(prompt, 1, 8192), char(10, 10))`
 const PREVIEW_CHARS = `(256 + CASE WHEN substr(prompt, 1, 12) = 'BRANCH SETUP' AND ${SETUP_END} > 0 THEN ${SETUP_END} + 1 ELSE 0 END)`
 
 /** List labels need a small prompt preview, never the multi-megabyte execution log. */
-export function readTaskPreviewList(db: Database.Database): Record<string, unknown>[] {
+export function readTaskPreviewList(db: Database.Database, id?: string): Record<string, unknown>[] {
   const optional = optionalColumns(db)
   const rows = db.prepare(`SELECT id, repo, branch, status, created_at AS createdAt,
     started_at AS startedAt, completed_at AS completedAt, commit_sha AS commitSha,
     substr(prompt, 1, ${PREVIEW_CHARS}) AS prompt, length(prompt) > ${PREVIEW_CHARS} AS prompt_truncated,
     substr(error_message, 1, 1024) AS errorMessage,
     length(COALESCE(log, '')) > 0 AS log_truncated${optional}
-    FROM tasks ORDER BY created_at DESC LIMIT 20`).all() as Record<string, unknown>[]
+    FROM tasks ${id ? 'WHERE id = ?' : 'ORDER BY created_at DESC LIMIT 20'}`).all(id ? [id] : []) as Record<string, unknown>[]
   return rows.map(row => ({ ...row, prompt_truncated: Boolean(row.prompt_truncated),
     log_truncated: Boolean(row.log_truncated), read_projection_version: 1 }))
 }

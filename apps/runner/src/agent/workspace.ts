@@ -15,6 +15,8 @@ export interface WorkspaceRequest {
 }
 /** A task that may run in its own worktree; repo is then that worktree's path and branch its topic. */
 export type RunnerTask = AgentTask & {
+  startId?: string
+  startScope?: string
   workspace?: WorkspaceRequest
   checkout?: { base?: string; branch?: string }
   stallMinutes?: number
@@ -22,6 +24,7 @@ export type RunnerTask = AgentTask & {
 }
 /** POST /tasks body: `repo` (an existing clone's path) or `workspace`; with workspace, `branch` names the topic. */
 export type TaskRequest = Omit<RunRequest, 'repo'> & {
+  startId?: unknown; startScope?: unknown
   repo?: string; workspace?: unknown; baseBranch?: unknown; stallMinutes?: unknown; exitGraceMinutes?: unknown
 }
 

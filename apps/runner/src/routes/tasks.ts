@@ -9,10 +9,11 @@ import {
   type RunnerTask, type TaskRequest, type WorkspaceRequest,
 } from '../agent/workspace.js'
 import {
-  insertTask,
+  admitTask,
+  findStartId,
+  type StartKey,
   getTask,
   listTasks,
-  countActiveTasks,
   setErrorMessage,
   updateTaskStatus,
 } from '../db/queries.js'
@@ -25,13 +26,26 @@ import { readTaskProjection, readTaskStatusList, readTaskPreviewList } from '../
 export const tasksRouter = Router()
 // Versioned contract, not a claim that either CLI is authenticated.
 tasksRouter.get('/capabilities', (_req, res) => {
-  res.json({ providerSelectionVersion: 1, providers: ['claude', 'codex'], models: { claude: CLAUDE_MODELS },
+  res.json({ startIds: 1, providerSelectionVersion: 1, providers: ['claude', 'codex'], models: { claude: CLAUDE_MODELS },
     // The gateway sends credentials only to a runner that says it can use one.
     ...(atlasUrl() ? { atlasMcp: 1, atlasPictures: 1 } : {}) })
 })
 
+function parseStart({ startId, startScope }: { startId?: unknown; startScope?: unknown }): StartKey | string | undefined {
+  if (startId === undefined) return undefined
+  if (typeof startId !== 'string' || !/^[A-Za-z0-9_-]{8,100}$/.test(startId)) {
+    return 'startId must be 8–100 letters, digits, dashes or underscores'
+  }
+  if (typeof startScope !== 'string' || !/^[A-Za-z0-9_-]{1,100}$/.test(startScope)) {
+    return 'startScope must be 1–100 letters, digits, dashes or underscores'
+  }
+  return { startId, startScope }
+}
+
 // POST /tasks — create and kick off a task
-tasksRouter.post('/', (req: Request, res: Response) => {
+tasksRouter.post('/', (req, res) => postTask(req, res, runTask))
+
+export function postTask(req: Request, res: Response, launch: typeof runTask) {
   const body = (req.body ?? {}) as TaskRequest & { atlasMcp?: unknown; atlasPictures?: unknown }
 
   if (body.provider !== undefined && body.provider !== 'claude' && body.provider !== 'codex') {
@@ -115,13 +129,15 @@ tasksRouter.post('/', (req: Request, res: Response) => {
     branch = body.branch ?? (typeof body.baseBranch === 'string' ? body.baseBranch : '')
   }
 
-  if (countActiveTasks() >= config.maxConcurrentTasks) {
-    res.status(429).json({ error: 'max concurrent tasks reached' })
+  const start = parseStart(body)
+  if (typeof start === 'string') {
+    res.status(400).json({ error: start })
     return
   }
 
   const task: RunnerTask = {
     id,
+    ...start,
     provider: body.provider ?? 'claude',
     ...(body.model ? { model: body.model } : {}),
     autoCommit: body.autoCommit ?? config.autoCommit,
@@ -138,20 +154,48 @@ tasksRouter.post('/', (req: Request, res: Response) => {
     ...(typeof body.exitGraceMinutes === 'number' ? { exitGraceMinutes: body.exitGraceMinutes } : {}),
   }
 
-  insertTask(task)
+  const admission = admitTask.immediate(task, config.maxConcurrentTasks)
+  if (admission.kind === 'repeat') {
+    res.status(201).json({ taskId: admission.taskId })
+    return
+  }
+  if (admission.kind === 'conflict') {
+    res.status(409).json({ error: 'startId already used for a different repo or prompt in this scope' })
+    return
+  }
+  if (admission.kind === 'full') {
+    res.status(429).json({ error: 'max concurrent tasks reached' })
+    return
+  }
 
   const emitter = createEmitter(task.id)
 
   // Run async — do not await here
-  runTask(task, emitter, { token: atlasToken, pass }).catch((err) => {
+  launch(task, emitter, { token: atlasToken, pass }).catch((err) => {
     console.error('[runner] uncaught error in runTask', err)
   })
 
   res.status(201).json({ taskId: task.id })
-})
+}
 
 // GET /tasks — last 20
 tasksRouter.get('/', (req: Request, res: Response) => {
+  const start = parseStart(req.query)
+  if (typeof start === 'string') {
+    res.status(400).json({ error: start })
+    return
+  }
+  if (start) {
+    const id = findStartId(start)
+    if (!id) {
+      res.json([])
+      return
+    }
+    if (req.query.view === 'status') res.json(readTaskStatusList(db, id))
+    else if (req.query.view === 'list') res.json(readTaskPreviewList(db, id))
+    else res.json([getTask(id)])
+    return
+  }
   res.json(req.query.view === 'status' ? readTaskStatusList(db)
     : req.query.view === 'list' ? readTaskPreviewList(db) : listTasks(20))
 })
