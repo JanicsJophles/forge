@@ -5,10 +5,11 @@ import { config, isRepoAllowed } from '../config.js'
 import {
   insertTask,
   getTask,
-  listTasks,
   countActiveTasks,
   updateTaskStatus,
 } from '../db/queries.js'
+import { db } from '../db/schema.js'
+import { listTasks, readTaskPreviewList, readTaskStatusList } from '../db/task-projection.js'
 import { createEmitter, getEmitter } from '../agent/stream.js'
 import { runTask, killTask } from '../agent/runner.js'
 import { getCurrentBranch } from '../agent/git.js'
@@ -64,9 +65,11 @@ tasksRouter.post('/', (req: Request, res: Response) => {
   res.status(201).json({ taskId: task.id })
 })
 
-// GET /tasks — last 20
-tasksRouter.get('/', (_req: Request, res: Response) => {
-  res.json(listTasks(20))
+// GET /tasks — unfinished work and the latest 20 finished tasks
+tasksRouter.get('/', (req: Request, res: Response) => {
+  const { view } = req.query
+  res.json(view === 'status' ? readTaskStatusList(db)
+    : view === 'list' ? readTaskPreviewList(db) : listTasks(db))
 })
 
 // GET /tasks/:id — single task

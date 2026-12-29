@@ -51,11 +51,6 @@ export function getTask(id: string): AgentTask | undefined {
   return row ? rowToTask(row) : undefined
 }
 
-export function listTasks(limit = 20): AgentTask[] {
-  const rows = db.prepare('SELECT * FROM tasks ORDER BY created_at DESC LIMIT ?').all(limit) as TaskRow[]
-  return rows.map(rowToTask)
-}
-
 export function updateTaskStatus(id: string, status: TaskStatus): void {
   if (status === 'running') {
     db.prepare(`UPDATE tasks SET status = ?, started_at = datetime('now') WHERE id = ?`).run(status, id)
