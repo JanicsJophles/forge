@@ -3,7 +3,7 @@ import type { TaskStatus } from '@forge/shared'
 import type { RunnerTask as AgentTask } from '../agent/workspace.js'
 
 interface TaskRow {
-  provider: 'claude' | 'codex'
+  provider: AgentTask['provider']
   auto_commit: number | null
   id: string
   repo: string
@@ -26,6 +26,8 @@ interface TaskRow {
 function rowToTask(row: TaskRow): AgentTask {
   return {
     provider: row.provider,
+    ...(row.provider === 'agy' ? { conversationId: db.prepare('SELECT conversation_id FROM agy_conversations WHERE task_id = ?')
+      .pluck().get(row.id) as string | undefined } : {}),
     model: row.model ?? undefined,
     autoCommit: row.auto_commit == null ? undefined : Boolean(row.auto_commit),
     id: row.id,
@@ -68,6 +70,15 @@ export function insertTask(task: AgentTask): void {
     workspaceBase: task.workspace?.base ?? null,
     model: task.model ?? null,
   })
+}
+
+export function saveConversation(id: string, conversationId: string) {
+  db.prepare('INSERT OR REPLACE INTO agy_conversations VALUES (?, ?)').run(id, conversationId)
+}
+
+export function knownConversation(repo: string, conversationId: string) {
+  return db.prepare(`SELECT 1 FROM agy_conversations JOIN tasks ON tasks.id = task_id
+    WHERE COALESCE(workspace_repo, repo) = ? AND conversation_id = ?`).get(repo, conversationId)
 }
 
 export function getTask(id: string): AgentTask | undefined {

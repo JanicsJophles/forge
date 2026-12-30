@@ -12,6 +12,9 @@ export function modelProblem(provider: AgentProvider, model: unknown): string | 
   return (CLAUDE_MODELS as readonly unknown[]).includes(model) ? null : `model must be one of ${CLAUDE_MODELS.join(', ')}`
 }
 
+// These prefixes may run OUTSIDE the sandbox. Never add a shell, interpreter or command dispatcher.
+const agySettings = JSON.stringify({ permissions: { allow: ['command(pwd)'] } })
+
 export function providerCommand(provider: AgentProvider, model?: string): { command: string; args: string[] } {
   switch (provider) {
     // stream-json (which needs --verbose with -p) gives one event per line: the runner turns them into live log lines.
@@ -25,6 +28,9 @@ export function providerCommand(provider: AgentProvider, model?: string): { comm
     // failed while the task still reported success. Like Claude above, Codex relies on the container and the
     // non-root run user (executionIdentity refuses uid 0) as its sandbox.
     case 'codex': return { command: 'codex', args: ['exec', '--dangerously-bypass-approvals-and-sandbox', '-'] }
+    case 'agy': return {
+      command: 'agy', args: ['--sandbox', '--mode', 'accept-edits', '--output-format', 'json', '--settings', agySettings, '-p'],
+    }
     default: throw new Error('Unsupported agent provider')
   }
 }

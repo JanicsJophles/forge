@@ -62,6 +62,7 @@ export interface AtlasCredentials {
 /** What to add to the agent's launch so it can use the Atlas tools: arguments that go first, and its environment. */
 export function atlasLaunch(provider: AgentProvider, { token, pass }: AtlasCredentials, url = atlasUrl()): { args: string[]; env: Record<string, string> } {
   const env: Record<string, string> = {}
+  if (provider === 'agy') return { args: [], env }
   if (url && pass) env[PICTURE_ENV] = pass
   if (!token || !url) return { args: [], env }
   return {

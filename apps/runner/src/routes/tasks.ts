@@ -10,6 +10,7 @@ import {
 } from '../agent/workspace.js'
 import {
   admitTask,
+  knownConversation,
   findStartId,
   type StartKey,
   getTask,
@@ -22,11 +23,15 @@ import { runTask, killTask, CANCELLED_BY_REQUEST } from '../agent/runner.js'
 import { invalidWatchdogOverride } from '../agent/watchdog.js'
 import { db } from '../db/schema.js'
 import { readTaskProjection, readTaskStatusList, readTaskPreviewList } from '../db/task-projection.js'
+import { agyUsage } from '../agent/agy.js'
 
 export const tasksRouter = Router()
-// Versioned contract, not a claim that either CLI is authenticated.
-tasksRouter.get('/capabilities', (_req, res) => {
-  res.json({ startIds: 1, providerSelectionVersion: 1, providers: ['claude', 'codex'], models: { claude: CLAUDE_MODELS },
+// Claude and Codex advertise the selection contract. Only advertise agy with verified usage.
+tasksRouter.get('/capabilities', async (_req, res) => {
+  const usage = await agyUsage()
+  const providers = ['claude', 'codex']
+  if (usage) providers.push('agy')
+  res.json({ startIds: 1, providerSelectionVersion: 1, providers, remainingPercent: usage && { agy: usage }, models: { claude: CLAUDE_MODELS },
     // The gateway sends credentials only to a runner that says it can use one.
     ...(atlasUrl() ? { atlasMcp: 1, atlasPictures: 1 } : {}) })
 })
@@ -48,8 +53,8 @@ tasksRouter.post('/', (req, res) => postTask(req, res, runTask))
 export function postTask(req: Request, res: Response, launch: typeof runTask) {
   const body = (req.body ?? {}) as TaskRequest & { atlasMcp?: unknown; atlasPictures?: unknown }
 
-  if (body.provider !== undefined && body.provider !== 'claude' && body.provider !== 'codex') {
-    res.status(400).json({ error: 'provider must be claude or codex' })
+  if (body.provider !== undefined && body.provider !== 'claude' && body.provider !== 'codex' && body.provider !== 'agy') {
+    res.status(400).json({ error: 'provider must be claude, codex or agy' })
     return
   }
   const badModel = modelProblem(body.provider ?? 'claude', body.model)
@@ -87,6 +92,12 @@ export function postTask(req: Request, res: Response, launch: typeof runTask) {
   let pass: string | undefined
   try { pass = picturePass(body.atlasPictures) } catch {
     res.status(400).json({ error: 'atlasPictures is not valid' })
+    return
+  }
+
+  if (body.provider === 'agy' && (body.prompt.includes('\0') ||
+      (atlasToken && body.prompt.includes(atlasToken)) || (pass && body.prompt.includes(pass)))) {
+    res.status(400).json({ error: 'invalid agy prompt' })
     return
   }
 
@@ -129,6 +140,11 @@ export function postTask(req: Request, res: Response, launch: typeof runTask) {
     branch = body.branch ?? (typeof body.baseBranch === 'string' ? body.baseBranch : '')
   }
 
+  if (body.conversationId !== undefined && (body.provider !== 'agy' ||
+      typeof body.conversationId !== 'string' || !knownConversation(workspace?.repo ?? repo, body.conversationId))) {
+    res.status(400).json({ error: 'unknown agy conversation for this repo' })
+    return
+  }
   const start = parseStart(body)
   if (typeof start === 'string') {
     res.status(400).json({ error: start })
@@ -138,6 +154,7 @@ export function postTask(req: Request, res: Response, launch: typeof runTask) {
   const task: RunnerTask = {
     id,
     ...start,
+    ...(body.conversationId ? { conversationId: body.conversationId } : {}),
     provider: body.provider ?? 'claude',
     ...(body.model ? { model: body.model } : {}),
     autoCommit: body.autoCommit ?? config.autoCommit,

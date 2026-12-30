@@ -14,6 +14,10 @@ db.pragma('journal_mode = WAL')
 db.pragma('foreign_keys = ON')
 
 db.exec(`
+  CREATE TABLE IF NOT EXISTS agy_conversations (
+    task_id TEXT PRIMARY KEY REFERENCES tasks(id) ON DELETE CASCADE,
+    conversation_id TEXT NOT NULL
+  );
   CREATE TABLE IF NOT EXISTS tasks (
     id           TEXT PRIMARY KEY,
     repo         TEXT NOT NULL,

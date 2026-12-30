@@ -1,7 +1,8 @@
 export type TaskStatus = 'queued' | 'running' | 'completed' | 'failed'
-export type AgentProvider = 'claude' | 'codex'
+export type AgentProvider = 'claude' | 'codex' | 'agy'
 
 export interface AgentTask {
+  conversationId?: string
   provider?: AgentProvider
   /** The Claude model picked for this task. Absent: the runner account's own default. */
   model?: string
@@ -26,6 +27,7 @@ export interface TaskEvent {
 }
 
 export interface RunRequest {
+  conversationId?: string
   provider?: AgentProvider
   model?: string
   repo: string          // absolute path on the LXC / local machine

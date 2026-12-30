@@ -9,10 +9,12 @@ import {
   setErrorMessage,
   setCommitSha,
   setTaskBranch,
+  saveConversation,
 } from '../db/queries.js'
 import { removeEmitter, makeEvent } from './stream.js'
 import { COPY_IN_USE, checkoutFailure, gitCommit, prepareCheckout } from './git.js'
 import { type AtlasCredentials, atlasLaunch, mediaToken, tokenMasker } from './atlas.js'
+import { agyIdentity, agyResult, agyUsage } from './agy.js'
 import { providerCommand, executionIdentity, checkCodexLogin } from './provider.js'
 import { ClaudeStreamParser, type ClaudeOutcome, failureReason } from './claude-stream.js'
 import { createWorkspace, finishWorkspace, withRepoLock, workspaceLayout, type RunnerTask } from './workspace.js'
@@ -54,7 +56,12 @@ export async function runTask(task: RunnerTask, emitter: EventEmitter, credentia
   const provider = task.provider ?? 'claude'
   let identity: ReturnType<typeof executionIdentity>
   try {
-    identity = executionIdentity(provider === 'codex' ? config.codexRunUser : config.claudeRunUser)
+    if (provider === 'agy') {
+      identity = agyIdentity()
+      const usage = await agyUsage()
+      if (!usage) throw new Error('agy unavailable or usage could not be verified')
+      log(`[forge] Gemini remaining: weekly ${usage.weekly}%, 5-hour ${usage.fiveHour}%\n`)
+    } else identity = executionIdentity(provider === 'codex' ? config.codexRunUser : config.claudeRunUser)
     if (provider === 'codex') await checkCodexLogin(identity)
   } catch (err) {
     const message = `[forge] ${provider} setup failed: ${err instanceof Error ? err.message : 'unknown error'}`
@@ -138,6 +145,10 @@ export async function runTask(task: RunnerTask, emitter: EventEmitter, credentia
   emitter.emit('event', makeEvent('log', startMsg))
 
   const command = providerCommand(provider, task.model)
+  if (provider === 'agy') {
+    if (task.conversationId) command.args.unshift('-r', task.conversationId)
+    command.args.push(task.prompt)
+  }
   const atlas = atlasLaunch(provider, credentials)
   const media = mediaToken(atlas.env)
   log(atlas.args.length ? '[forge] Atlas tools: on\n' : '[forge] Atlas tools: off (no task token)\n')
@@ -225,9 +236,16 @@ export async function runTask(task: RunnerTask, emitter: EventEmitter, credentia
 
   // Claude prints stream-json events: each becomes a short log line, never raw JSON. Codex output is kept as is.
   const claudeStream = provider === 'claude' ? new ClaudeStreamParser(undefined, task.repo) : null
-  if (claudeStream) proc.stdout.setEncoding('utf8') // decodes characters split across chunks
+  // agy emits one final JSON object. Never stream the envelope or its diagnostics.
+  const maxAgyJson = 1024 * 1024
+  let agyJson = ''
+  if (claudeStream || provider === 'agy') proc.stdout.setEncoding('utf8') // decodes characters split across chunks
   proc.stdout.on('data', (data: Buffer | string) => {
     watchdog.output()
+    if (provider === 'agy') {
+      if (agyJson.length <= maxAgyJson) agyJson += data
+      return
+    }
     const before = claudeStream?.outcome
     buffer += stdoutMask(claudeStream ? claudeStream.push(String(data)) : data.toString())
     if (claudeStream && claudeStream.outcome !== before) watchdog.result()
@@ -235,6 +253,7 @@ export async function runTask(task: RunnerTask, emitter: EventEmitter, credentia
 
   proc.stderr.on('data', (data: Buffer) => {
     watchdog.output()
+    if (provider === 'agy') return
     const text = stderrMask(data.toString()).split('\n').map(l => l ? `[stderr] ${l}` : '').join('\n')
     buffer += text
   })
@@ -247,6 +266,9 @@ export async function runTask(task: RunnerTask, emitter: EventEmitter, credentia
     // Final flush before wrapping up
     if (flushTimer) clearInterval(flushTimer)
     if (claudeStream) buffer += stdoutMask(claudeStream.end()) + outcomeLine(claudeStream.outcome)
+    const result = provider === 'agy' ? agyResult(agyJson, maxAgyJson) : undefined
+    if (result?.conversationId) saveConversation(task.id, result.conversationId)
+    if (result && !result.error && code === 0) buffer += stdoutMask(result.answer + '\n')
     flush(true)
 
     activeProcs.delete(task.id)
@@ -255,7 +277,7 @@ export async function runTask(task: RunnerTask, emitter: EventEmitter, credentia
     // Killed only because it would not exit after a successful result: the agent's work stands.
     const finishedThenKilled = verdict?.kind === 'lingering' && claudeStream?.outcome !== undefined
       && !claudeStream.outcome.isError
-    if (!stopped && (code === 0 || finishedThenKilled)) {
+    if (!stopped && !result?.error && (code === 0 || finishedThenKilled)) {
       // Auto-commit if enabled
       if (task.autoCommit ?? config.autoCommit) {
         try {
@@ -284,7 +306,9 @@ export async function runTask(task: RunnerTask, emitter: EventEmitter, credentia
       emitter.emit('event', makeEvent('complete', 'Task completed successfully'))
     } else {
       const reason = stopped ? CANCELLED_BY_REQUEST
-        : verdict ? `watchdog: ${verdict.message}` : `${provider} exited with code ${code}`
+        : verdict ? `watchdog: ${verdict.message}`
+        : result?.error && (code === 0 || agyJson.trim()) ? result.error
+        : `${provider} exited with code ${code}`
       const errMsg = `[forge] ${reason}\n`
       appendLog(task.id, errMsg)
       setErrorMessage(task.id, (!stopped && !verdict && failureReason(claudeStream?.outcome)) || reason)
