@@ -14,6 +14,7 @@ import {
 import { removeEmitter, makeEvent } from './stream.js'
 import { COPY_IN_USE, checkoutFailure, gitCommit, prepareCheckout } from './git.js'
 import { type AtlasCredentials, atlasLaunch, mediaToken, tokenMasker } from './atlas.js'
+import { publicationBase, publish, PublishError } from './agy-publish.js'
 import { agyIdentity, agyResult, agyUsage } from './agy.js'
 import { providerCommand, executionIdentity, checkCodexLogin } from './provider.js'
 import { ClaudeStreamParser, type ClaudeOutcome, failureReason } from './claude-stream.js'
@@ -85,6 +86,7 @@ export async function runTask(task: RunnerTask, emitter: EventEmitter, credentia
     emitter.emit('event', makeEvent('log', line))
   }
   // Workspace tasks: drop the worktree when nothing would be lost, otherwise keep it and say where it is.
+  let start: Awaited<ReturnType<typeof publicationBase>> | undefined
   async function releaseWorkspace() {
     if (!task.workspace) return
     try {
@@ -116,6 +118,7 @@ export async function runTask(task: RunnerTask, emitter: EventEmitter, credentia
       if (use && (use.exclusive || task.workspace)) throw new Error(COPY_IN_USE)
       if (task.workspace) {
         await createWorkspace(workspaceLayout, task.id, task.workspace, task.branch, identity)
+        if (provider === 'agy') start = await publicationBase(task.repo, identity)
         log(`[forge] workspace ready: ${task.repo} on ${task.branch} from origin/${task.workspace.base}\n`)
       } else {
         const branch = await prepareCheckout(task.repo, task.checkout ?? {}, identity, !!use)
@@ -277,9 +280,24 @@ export async function runTask(task: RunnerTask, emitter: EventEmitter, credentia
     // Killed only because it would not exit after a successful result: the agent's work stands.
     const finishedThenKilled = verdict?.kind === 'lingering' && claudeStream?.outcome !== undefined
       && !claudeStream.outcome.isError
-    if (!stopped && !result?.error && (code === 0 || finishedThenKilled)) {
+    let problem = result?.error
+    const cancelledNow = () => getTask(task.id)?.status !== 'running'
+    if (result && !stopped && !problem && !verdict && code === 0) {
+      try {
+        if (!start) throw new PublishError('publishing requires a task workspace')
+        await reapLeftovers()
+        const url = await publish(task, start, identity, log, sha => {
+          setCommitSha(task.id, sha)
+          log(`[forge] committed: ${sha}\n`)
+        }, cancelledNow)
+        log(outcomeLine({ prUrl: url }))
+      } catch (err) {
+        problem = err instanceof PublishError ? err.message : 'could not commit or publish Gemini changes'
+      }
+    }
+    if (!stopped && !problem && !(result && (verdict || cancelledNow())) && (code === 0 || finishedThenKilled)) {
       // Auto-commit if enabled
-      if (task.autoCommit ?? config.autoCommit) {
+      if (!result && (task.autoCommit ?? config.autoCommit)) {
         try {
           const sha = gitCommit(
             task.repo,
@@ -305,9 +323,9 @@ export async function runTask(task: RunnerTask, emitter: EventEmitter, credentia
       updateTaskStatus(task.id, 'completed')
       emitter.emit('event', makeEvent('complete', 'Task completed successfully'))
     } else {
-      const reason = stopped ? CANCELLED_BY_REQUEST
+      const reason = stopped || (result && cancelledNow()) ? CANCELLED_BY_REQUEST
         : verdict ? `watchdog: ${verdict.message}`
-        : result?.error && (code === 0 || agyJson.trim()) ? result.error
+        : problem && (code === 0 || agyJson.trim()) ? problem
         : `${provider} exited with code ${code}`
       const errMsg = `[forge] ${reason}\n`
       appendLog(task.id, errMsg)

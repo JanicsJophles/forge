@@ -23,15 +23,15 @@ import { runTask, killTask, CANCELLED_BY_REQUEST } from '../agent/runner.js'
 import { invalidWatchdogOverride } from '../agent/watchdog.js'
 import { db } from '../db/schema.js'
 import { readTaskProjection, readTaskStatusList, readTaskPreviewList } from '../db/task-projection.js'
-import { agyUsage } from '../agent/agy.js'
+import { cachedUsage } from '../agent/agy.js'
 
 export const tasksRouter = Router()
 // Claude and Codex advertise the selection contract. Only advertise agy with verified usage.
 tasksRouter.get('/capabilities', async (_req, res) => {
-  const usage = await agyUsage()
+  const { usage, age } = cachedUsage()
   const providers = ['claude', 'codex']
   if (usage) providers.push('agy')
-  res.json({ startIds: 1, providerSelectionVersion: 1, providers, remainingPercent: usage && { agy: usage }, models: { claude: CLAUDE_MODELS },
+  res.json({ startIds: 1, providerSelectionVersion: 1, providers, usageAgeMs: usage && { agy: age }, remainingPercent: usage && { agy: usage }, models: { claude: CLAUDE_MODELS },
     // The gateway sends credentials only to a runner that says it can use one.
     ...(atlasUrl() ? { atlasMcp: 1, atlasPictures: 1 } : {}) })
 })

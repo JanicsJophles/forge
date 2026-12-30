@@ -1,8 +1,9 @@
+import { setTimeout as delay } from 'node:timers/promises'
 import test from 'node:test'
 import assert from 'node:assert/strict'
 import { once } from 'node:events'
 import { execFileSync } from 'node:child_process'
-import { mkdtempSync, readFileSync, rmSync, symlinkSync, writeFileSync } from 'node:fs'
+import { existsSync, mkdtempSync, readFileSync, rmSync, symlinkSync, writeFileSync } from 'node:fs'
 import { tmpdir, userInfo } from 'node:os'
 import express from 'express'
 
@@ -11,11 +12,35 @@ test('agy selection, isolated launch and explicit continuation', async t => {
   const repo = dir + '/repo'
   const git = (...args) => execFileSync('git', args)
   git('init', '-q', '-b', 'main', repo)
+  writeFileSync(repo + '/tracked', 'before')
+  writeFileSync(repo + '/deleted', 'before')
+  writeFileSync(repo + '/.gitignore', 'ignored')
+  git('-C', repo, 'add', 'tracked', 'deleted', '.gitignore')
   git('-C', repo, '-c', 'user.name=test', '-c', 'user.email=test', 'commit', '-q', '--allow-empty', '-m', 'init')
   git('-C', repo, 'remote', 'add', 'origin', '.')
-  for (const name of ['git', 'chown']) symlinkSync('/usr/bin/' + name, dir + '/' + name)
+  for (const name of ['chown', 'mkdir', 'ps']) symlinkSync('/usr/bin/' + name, dir + '/' + name)
+  const script = (name, body) => writeFileSync(dir + '/' + name, '#!/bin/sh\n' + body, { mode: 0o755 })
+  script('git', `
+if [ "$1" = push ]; then
+  echo push >> '${dir}/pushes'
+  case "$*" in *forge/no-draft*) exec /usr/bin/git "$@";; esac
+  /usr/bin/git "$@" || exit 1
+  exit 1
+fi
+exec /usr/bin/git -c user.name=test -c user.email=test "$@"`)
+  script('gh', `
+[ "$1" = pr ] || exit 2
+case "$2" in
+  list) if [ -f '${dir}/pr' ]; then /bin/cat '${dir}/pr'; else echo '[]'; fi;;
+  create)
+    case "$*" in *forge/no-draft*) exit 1;; esac
+    echo create >> '${dir}/creates'
+    case "$*" in *"--head forge/send --base main --draft --label hold"*) ;; *) exit 3;; esac
+    echo '[{"url":"https://example.invalid/test/project/pull/1","isDraft":true,"headRefOid":"'$(git rev-parse HEAD)'"}]' > '${dir}/pr'
+    exit 1;;
+esac`)
   const token = 'atask_test.' + 'x'.repeat(43), pass = 'apic_test.' + 'y'.repeat(43)
-  Object.assign(process.env, { PATH: dir, DATA_DIR: dir, ALLOWED_REPO_PATHS: dir, AUTO_COMMIT: 'false',
+  Object.assign(process.env, { PATH: dir, WORKSPACE_ROOT: dir, WORKSPACE_REPOS: 'sample=' + repo, DATA_DIR: dir, ALLOWED_REPO_PATHS: dir, AUTO_COMMIT: 'false',
     CODEX_RUN_USER: userInfo().username,
     ATLAS_TASK_TOKEN: 'inherited', ATLAS_PICTURE_PASS: 'inherited' })
   const { db } = await import('../src/db/schema.ts')
@@ -57,6 +82,8 @@ test('agy selection, isolated launch and explicit continuation', async t => {
 [ -z "$ATLAS_TASK_TOKEN$ATLAS_PICTURE_PASS" ] || exit 8
 echo private-marker >&2
 if [ "$*" = "-p /usage --output-format json" ]; then
+  echo probe >> '${dir}/probes'
+  if [ -f '${dir}/slow' ]; then /bin/sleep 1; fi
   echo '{"status":"SUCCESS","response":"Gemini Models\\t Weekly Limit Remaining\\t 42%\\nGemini Models\\t Five Hour Limit Remaining\\t 0%"}'
   exit
 fi
@@ -64,6 +91,18 @@ if [ "$1" = -r ] && [ "$2" = talk-1 ]; then resumed=yes; shift 2; fi
 [ "$1 $2 $3 $4 $5 $6" = "--sandbox --mode accept-edits --output-format json --settings" ] || exit 7
 [ "$7" = '{"permissions":{"allow":["command(pwd)"]}}' ] && [ "$8" = -p ] && [ "$#" = 9 ] || exit 6
 case "$9" in
+  unchanged) echo '{"status":"SUCCESS","response":"ok"}';;
+  stopped) echo ready > '${dir}/ready'; /bin/sleep 20;;
+  wrong) git switch -c other; echo change > tracked; echo '{"status":"SUCCESS","response":"ok"}';;
+  send|refused)
+    echo after > tracked
+    /bin/rm deleted
+    echo new > 'new [file]'
+    echo skip > ignored
+    echo skip > .env.local
+    echo 'API_KEY=private-marker' > ordinary
+    git add .env.local
+    echo '{"status":"SUCCESS","response":"ok"}';;
   denied) echo '{"status":"SUCCESS","conversation_id":"talk-1","response":"done","denied_actions":["private-marker"]}';;
   malformed) echo private-marker;;
   empty) echo '{"status":"SUCCESS","response":" "}' ;;
@@ -72,8 +111,6 @@ case "$9" in
     echo '{"status":"SUCCESS","response":"continued ${token} ${pass}","other":"private-marker"}';;
   *) exit 4;;
 esac`)
-  assert.deepEqual(await get('capabilities'), { ...original, providers: [...original.providers, 'agy'],
-    remainingPercent: { agy: { weekly: 42, fiveHour: 0 } } })
   for (const [prompt, reason] of [['malformed', /invalid/], ['empty', /empty answer/], ['exit', /code 4/], ['denied', /denied/]]) {
     const task = await run(prompt)
     assert.equal(task.status, 'failed')
@@ -83,7 +120,72 @@ esac`)
   }
   assert.equal((await post('resume', { conversationId: 'unknown' })).status, 400)
   const task = await run('resume', { conversationId: 'talk-1' })
-  assert.equal(task.status, 'completed', task.log)
+  assert.match(task.errorMessage, /requires a task workspace/)
   assert.match(task.log, /continued/)
   assert.equal(readFileSync(repo + '/change', 'utf8').trim(), 'edited')
+
+  const count = name => readFileSync(dir + '/' + name, 'utf8').trim().split('\n').length
+  await t.test('cached age and simultaneous reads during a slow refresh', async () => {
+    const warm = await get('capabilities')
+    assert.deepEqual(warm.providers, [...original.providers, 'agy'])
+    assert.deepEqual(warm.remainingPercent, { agy: { weekly: 42, fiveHour: 0 } })
+    const probes = count('probes')
+    await delay(20)
+    assert.ok((await get('capabilities')).usageAgeMs.agy >= warm.usageAgeMs.agy + 15)
+    assert.equal(count('probes'), probes)
+    writeFileSync(dir + '/slow', '')
+    const now = Date.now
+    Date.now = () => now() + 200_000
+    try {
+      const reads = await Promise.all([get('capabilities'), get('capabilities')])
+      for (const read of reads) assert.ok(read.usageAgeMs.agy >= 200_000)
+      await (await import('../src/agent/agy.ts')).agyUsage()
+      assert.equal(count('probes'), probes + 1)
+      assert.ok((await get('capabilities')).usageAgeMs.agy < 1000)
+    } finally { Date.now = now; rmSync(dir + '/slow') }
+  })
+  const workspace = { repo: undefined, workspace: { repo: 'sample', base: 'main' } }
+  await t.test('empty results, no edits and wrong branches cannot publish', async () => {
+    assert.equal((await post('send', { ...workspace, branch: 'main' })).status, 400)
+    for (const [prompt, reason] of [['unchanged', /no publishable changes/], ['wrong', /branch/], ['empty', /empty/]]) {
+      const failed = await run(prompt, workspace)
+      assert.equal(failed.status, 'failed')
+      assert.match(failed.errorMessage, reason, failed.log)
+    }
+  })
+  await t.test('stop prevents publishing', async () => {
+    const { taskId } = await (await post('stopped', workspace)).json()
+    for (let i = 0; i < 100 && !existsSync(dir + '/ready'); i++) await delay(25)
+    assert.ok(existsSync(dir + '/ready'))
+    await fetch(url + taskId, { method: 'DELETE' })
+    await (await fetch(url + taskId + '/stream')).text()
+    assert.match((await get(taskId)).errorMessage, /cancelled/)
+    assert.ok(!existsSync(dir + '/pushes'))
+  })
+  await t.test('a refused push fails without opening a draft', async () => {
+    git('-C', repo, 'branch', 'forge/taken')
+    const refused = await run('refused', { ...workspace, branch: 'forge/taken' })
+    assert.equal(refused.status, 'failed')
+    assert.match(refused.errorMessage, /push refused/, refused.log)
+    assert.ok(!existsSync(dir + '/creates'))
+  })
+  await t.test('a push alone does not complete the task', async () => {
+    const failed = await run('send', { ...workspace, branch: 'forge/no-draft' })
+    assert.equal(failed.status, 'failed')
+    assert.match(failed.errorMessage, /draft pull request/, failed.log)
+    assert.ok(failed.commitSha)
+  })
+  await t.test('lost replies and concurrent starts publish safe paths and one draft once', async () => {
+    const send = { ...workspace, branch: 'forge/send', startId: 'send-once', startScope: 'test' }
+    const [one, two] = await Promise.all([run('send', send), run('send', send)])
+    assert.equal(one.status, 'completed', one.log)
+    assert.equal(one.id, two.id)
+    assert.match(one.log, /outcome: PR .*pull\/1/)
+    for (const path of ['ignored', '.env.local', 'ordinary']) assert.ok(one.log.includes(path), one.log)
+    assert.equal(git('-C', repo, 'diff', '--name-only', 'main', 'forge/send').toString(), 'deleted\nnew [file]\ntracked\n')
+    assert.equal(git('-C', repo, 'rev-parse', 'forge/send').toString().trim(), one.commitSha)
+    assert.equal((await run('send', send)).id, one.id)
+    assert.equal(count('pushes'), 3)
+    assert.equal(count('creates'), 1)
+  })
 })

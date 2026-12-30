@@ -14,6 +14,7 @@ export interface RunOpts {
   env?: NodeJS.ProcessEnv
   /** Stops the command after this many milliseconds. */
   timeout?: number
+  raw?: boolean
 }
 
 function git(args: string[], cwd: string, opts: RunOpts): string {
@@ -44,7 +45,7 @@ export function execAsAgent(file: string, args: string[], cwd: string, opts: Run
       if (err?.killed && opts.timeout) reject(new Error(`${file} ${args[0]} got no answer for ${Math.round(opts.timeout / 1000)} seconds`))
       // The message reaches the task log: credentials in it are masked.
       else if (err) reject(new Error(`${file} ${args[0]} failed: ${redact(String(stderr || err.message).trim(), 500)}`))
-      else resolve(stdout.trim())
+      else resolve(opts.raw ? stdout : stdout.trim())
     })
   })
 }

@@ -48,5 +48,19 @@ async function probe() {
 
 let pending: ReturnType<typeof probe> | undefined
 export function agyUsage() {
-  return pending ??= probe().finally(() => { pending = undefined })
+  return pending ??= probe().then(value => {
+    checked = Date.now()
+    reading = value
+    if (value) measured = checked
+    return value
+  }).finally(() => { pending = undefined })
+}
+
+let reading: Awaited<ReturnType<typeof probe>>
+let measured = 0, checked = 0
+
+export function cachedUsage() {
+  const now = Date.now()
+  if (now - checked >= 180_000) void agyUsage()
+  return { usage: reading, age: reading && Math.max(0, now - measured) }
 }
