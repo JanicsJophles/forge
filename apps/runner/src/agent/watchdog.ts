@@ -87,8 +87,8 @@ export class StallWatchdog {
   }
 
   check(now: number = Date.now()): StallVerdict | null {
-    if (this.agy && now - this.started >= MAX_WATCHDOG_MINUTES * 60_000)
-      return { kind: 'stalled', idleMs: now - this.lastOutputAt, message: 'agy reached the 24 hour time limit' }
+    if (this.agy && now - this.started >= 3 * 60 * 60_000)
+      return { kind: 'stalled', idleMs: now - this.lastOutputAt, message: 'agy reached the 3 hour time limit' }
     if (this.resultAt !== null && this.limits.exitGraceMs > 0) {
       const idleMs = now - this.resultAt
       if (idleMs >= this.limits.exitGraceMs) {

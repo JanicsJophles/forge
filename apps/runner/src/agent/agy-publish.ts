@@ -18,6 +18,14 @@ function hasKey(added: string) {
 
 export class PublishError extends Error {}
 
+const ghPath = '/usr/bin/gh'
+
+export async function checkPublishHelper(opts: RunOpts) {
+  await execAsAgent(ghPath, ['--version'], '/', { ...opts, timeout: 5000 }).catch(() => {
+    throw new PublishError(`GitHub CLI required for publishing: cannot run ${ghPath}`)
+  })
+}
+
 export async function publicationBase(repo: string, opts: RunOpts, branch: string) {
   const head = await gitAsync(['rev-parse', 'HEAD'], repo, opts)
   const origin = await gitAsync(['remote', 'get-url', 'origin'], repo, opts)
@@ -65,8 +73,18 @@ export async function publish(task: RunnerTask, start: Awaited<ReturnType<typeof
       (await lstat(file).catch(() => null))?.isFile() && await run('/bin/cat', [file], true) === value + '\n'
     if (!(await lstat(repo)).isDirectory() || !await matches(repo + '/.git', 'gitdir: ' + start.dir))
       throw new PublishError('workspace Git metadata changed')
-    if (!await matches(start.dir + '/HEAD', 'ref: ' + ref) ||
-        !await matches(start.common + '/' + ref, start.head)) throw new PublishError('task branch changed')
+    // A loose ref overrides any older packed entry. Only absence permits fallback.
+    const loose = start.common + '/' + ref
+    const packed = start.common + '/packed-refs'
+    const branchMatches = async () => {
+      // Packing can remove the file between lstat and cat.
+      if (await matches(loose, start.head).catch(() => false)) return true
+      if (await lstat(loose).catch(err => { if (err.code !== 'ENOENT') throw err })) return false
+      return (await lstat(packed).catch(() => null))?.isFile() &&
+        (await run('/bin/cat', [packed], true)).split('\n').includes(start.head + ' ' + ref)
+    }
+    if (!await matches(start.dir + '/HEAD', 'ref: ' + ref) || !await branchMatches())
+      throw new PublishError('task branch changed')
     await git('init', '--bare', '--template=', dir)
     env.GIT_ALTERNATE_OBJECT_DIRECTORIES = start.common + '/objects'
     await git('remote', 'add', '--', 'origin', start.origin)
@@ -124,10 +142,11 @@ export async function publish(task: RunnerTask, start: Awaited<ReturnType<typeof
     committed(sha)
     await verify(sha)
     // Only create a new remote ref. A lost acknowledgement is safe if the exact commit arrived.
+    const remoteGit = (...args: string[]) => git('-c', `credential.helper=!${ghPath} auth git-credential`, ...args)
     try {
-      await git('push', '--no-follow-tags', '--recurse-submodules=no', '--force-with-lease=' + ref + ':', 'origin', sha + ':' + ref)
+      await remoteGit('push', '--no-follow-tags', '--recurse-submodules=no', '--force-with-lease=' + ref + ':', 'origin', sha + ':' + ref)
     } catch {
-      const remote = await git('ls-remote', '--heads', 'origin', ref).catch(() => '')
+      const remote = await remoteGit('ls-remote', '--heads', 'origin', ref).catch(() => '')
       if (remote !== sha + '\t' + ref) throw new PublishError('push refused or could not be confirmed')
     }
     const gh = (...args: string[]) => run('gh', ['pr', ...args])

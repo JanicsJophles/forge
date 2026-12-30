@@ -2,18 +2,19 @@ import { setTimeout as delay } from 'node:timers/promises'
 import test from 'node:test'
 import assert from 'node:assert/strict'
 import { once } from 'node:events'
-import { execFileSync } from 'node:child_process'
+import child, { execFileSync } from 'node:child_process'
 import { existsSync, mkdtempSync, readFileSync, rmSync, symlinkSync, writeFileSync } from 'node:fs'
 import { tmpdir, userInfo } from 'node:os'
+import { syncBuiltinESMExports } from 'node:module'
 import express from 'express'
 
 test('Gemini has a hard deadline even when the idle timer is off and files keep changing', async () => {
   const { StallWatchdog } = await import('../src/agent/watchdog.ts')
   const clock = new StallWatchdog({ stallMs: 0, exitGraceMs: 0 }, 0, true)
-  const day = 24 * 60 * 60_000
-  clock.output(day - 1)
-  assert.equal(clock.check(day - 1), null)
-  assert.match(clock.check(day)?.message ?? '', /time limit/)
+  const deadline = 3 * 60 * 60_000
+  clock.output(deadline - 1)
+  assert.equal(clock.check(deadline - 1), null)
+  assert.match(clock.check(deadline)?.message ?? '', /3 hour time limit/)
 })
 
 test('agy selection, isolated launch and explicit continuation', async t => {
@@ -30,6 +31,12 @@ test('agy selection, isolated launch and explicit continuation', async t => {
   for (const name of ['chown', 'mkdir', 'ps']) symlinkSync('/usr/bin/' + name, dir + '/' + name)
   const script = (name, body) => writeFileSync(dir + '/' + name, '#!/bin/sh\n' + body, { mode: 0o755 })
   script('git', `
+if [ "$2" = 'credential.helper=!/usr/bin/gh auth git-credential' ]; then
+  shift 2
+  case "$*" in "push "*forge/auth*)
+    exec /usr/bin/git -c 'credential.helper=!${dir}/gh auth git-credential' -c remote.origin.pushurl="$(/bin/cat '${dir}/remote')" "$@";;
+  esac
+fi
 if [ "$1" = push ]; then
   echo push >> '${dir}/pushes'
   case "$*" in *forge/no-draft*) exec /usr/bin/git "$@";; esac
@@ -38,6 +45,7 @@ if [ "$1" = push ]; then
 fi
 exec /usr/bin/git -c user.name=test -c user.email=test "$@"`)
   script('gh', `
+if [ "$*" = "auth git-credential get" ]; then echo username=fixture; echo password=private-marker; exit 0; fi
 [ "$1" = pr ] || exit 2
 case "$2" in
   list) if [ -f '${dir}/pr' ]; then /bin/cat '${dir}/pr'; else echo '[]'; fi;;
@@ -53,9 +61,19 @@ esac`)
   Object.assign(process.env, { PATH: dir, WORKSPACE_ROOT: dir, WORKSPACE_REPOS: 'sample=' + repo, DATA_DIR: dir, ALLOWED_REPO_PATHS: dir, AUTO_COMMIT: 'false',
     CODEX_RUN_USER: userInfo().username,
     ATLAS_TASK_TOKEN: 'inherited', ATLAS_PICTURE_PASS: 'inherited' })
+  const exec = child.execFile
+  let missing = false
+  const mockExec = t.mock.method(child, 'execFile', (file, ...args) =>
+    exec(file === '/usr/bin/gh' ? (missing ? dir + '/absent' : '/bin/true') : file, ...args))
+  syncBuiltinESMExports()
+  t.after(() => { mockExec.mock.restore(); syncBuiltinESMExports() })
   const { db } = await import('../src/db/schema.ts')
   const { tasksRouter } = await import('../src/routes/tasks.ts')
-  const server = express().use(express.json()).use(tasksRouter).listen(0, 'localhost')
+  let authenticated = false
+  const server = express().use('/challenge', (req, res) => {
+    authenticated = req.headers.authorization === 'Basic ' + Buffer.from('fixture:private-marker').toString('base64')
+    res.set('WWW-Authenticate', 'Basic realm="fixture"').sendStatus(authenticated ? 403 : 401)
+  }).use(express.json()).use(tasksRouter).listen(0, 'localhost')
   t.after(async () => {
     server.closeAllConnections()
     await new Promise(resolve => server.close(resolve))
@@ -65,6 +83,7 @@ esac`)
   await once(server, 'listening')
   const url = 'http://localhost:' + server.address().port + '/'
   process.env.ATLAS_GATEWAY_URL = url
+  writeFileSync(dir + '/remote', url + 'challenge')
   const get = async path => (await fetch(url + path)).json()
   const post = (prompt, extra) => fetch(url, { method: 'POST', headers: { 'content-type': 'application/json' },
     body: JSON.stringify({ repo, prompt, provider: 'agy', atlasMcp: { token }, atlasPictures: { pass }, ...extra }) })
@@ -103,6 +122,10 @@ if [ "$1" = -r ] && [ "$2" = talk-1 ]; then resumed=yes; shift 2; fi
 case "$9" in
   unchanged) echo '{"status":"SUCCESS","response":"ok"}';;
   stopped) echo ready > '${dir}/ready'; /bin/sleep 20;;
+  moved)
+    git pack-refs --all && git commit -q --allow-empty -m moved || exit 9
+    echo change > tracked
+    echo '{"status":"SUCCESS","response":"ok"}';;
   wrong) git switch -c other; echo change > tracked; echo '{"status":"SUCCESS","response":"ok"}';;
   files)
     (for i in 1 2 3 4 5 6 7 8; do echo change >> tracked; /bin/sleep 0.1; done) &
@@ -131,6 +154,8 @@ case "$9" in
     echo after >> tracked
     echo 'export const token = input' > secrets.ts
     if [ "$(git branch --show-current)" = forge/send ]; then
+      git pack-refs --all || exit 9
+      [ ! -e "$(git rev-parse --git-common-dir)/refs/heads/forge/send" ] || exit 10
       git config filter.fixture.clean '${dir}/marker'
       git config diff.fixture.command '${dir}/marker'
       git config diff.fixture.textconv '${dir}/marker'
@@ -190,9 +215,16 @@ esac`)
     } finally { Date.now = now; rmSync(dir + '/slow') }
   })
   const workspace = { repo: undefined, workspace: { repo: 'sample', base: 'main' } }
+  await t.test('missing GitHub CLI stops the task before even probing agy', async () => {
+    const before = count('probes')
+    missing = true
+    try { assert.match((await run('unchanged', workspace)).errorMessage, /cannot run .*gh/) }
+    finally { missing = false }
+    assert.equal(count('probes'), before)
+  })
   await t.test('empty results, no edits and wrong branches cannot publish', async () => {
     assert.equal((await post('send', { ...workspace, branch: 'main' })).status, 400)
-    for (const [prompt, reason] of [['unchanged', /no publishable changes/], ['wrong', /branch/], ['empty', /empty/]]) {
+    for (const [prompt, reason] of [['unchanged', /no publishable changes/], ['wrong', /branch/], ['moved', /task branch changed/], ['empty', /empty/]]) {
       const failed = await run(prompt, workspace)
       assert.equal(failed.status, 'failed')
       assert.match(failed.errorMessage, reason, failed.log)
@@ -228,6 +260,11 @@ esac`)
     const files = await run('files', { ...workspace, stallMinutes: 0.007, branch: 'forge/files' })
     assert.ok(files.commitSha, files.log)
   })
+  await t.test('only the fixed push helper answers an HTTP challenge', async () => {
+    const task = await run('refused', { ...workspace, branch: 'forge/auth' })
+    assert.ok(authenticated, task.log)
+    assert.match(task.errorMessage, /push refused/)
+  })
   await t.test('a refused push fails without opening a draft', async () => {
     git('-C', repo, 'branch', 'forge/taken')
     const refused = await run('refused', { ...workspace, branch: 'forge/taken' })
@@ -241,7 +278,7 @@ esac`)
     assert.match(failed.errorMessage, /draft pull request/, failed.log)
     assert.ok(failed.commitSha)
   })
-  await t.test('lost replies and concurrent starts publish safe paths and one draft once', async () => {
+  await t.test('packed refs, lost replies and concurrent starts publish safe paths and one draft once', async () => {
     const send = { ...workspace, branch: 'forge/send', startId: 'send-once', startScope: 'test' }
     const [one, two] = await Promise.all([run('send', send), run('send', send)])
     assert.equal(one.status, 'completed', one.log)

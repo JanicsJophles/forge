@@ -15,7 +15,7 @@ import {
 import { removeEmitter, makeEvent } from './stream.js'
 import { COPY_IN_USE, checkoutFailure, gitCommit, prepareCheckout } from './git.js'
 import { type AtlasCredentials, atlasLaunch, mediaToken, tokenMasker } from './atlas.js'
-import { publicationBase, publish, PublishError } from './agy-publish.js'
+import { checkPublishHelper, publicationBase, publish, PublishError } from './agy-publish.js'
 import { agyIdentity, agyResult, agyUsage } from './agy.js'
 import { providerCommand, executionIdentity, checkCodexLogin } from './provider.js'
 import { ClaudeStreamParser, type ClaudeOutcome, failureReason } from './claude-stream.js'
@@ -60,6 +60,7 @@ export async function runTask(task: RunnerTask, emitter: EventEmitter, credentia
   try {
     if (provider === 'agy') {
       identity = agyIdentity()
+      await checkPublishHelper(identity)
       const usage = await agyUsage()
       if (!usage) throw new Error('agy unavailable or usage could not be verified')
       log(`[forge] Gemini remaining: weekly ${usage.weekly}%, 5-hour ${usage.fiveHour}%\n`)
