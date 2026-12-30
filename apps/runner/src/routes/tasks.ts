@@ -171,7 +171,13 @@ export function postTask(req: Request, res: Response, launch: typeof runTask) {
     ...(typeof body.exitGraceMinutes === 'number' ? { exitGraceMinutes: body.exitGraceMinutes } : {}),
   }
 
-  const admission = admitTask.immediate(task, config.maxConcurrentTasks)
+  let admission
+  try {
+    admission = admitTask.immediate(task, config.maxConcurrentTasks)
+  } catch (err) {
+    if (!start) throw err
+    return unknownStart(res)
+  }
   if (admission.kind === 'repeat') {
     res.status(201).json({ taskId: admission.taskId })
     return
@@ -195,6 +201,10 @@ export function postTask(req: Request, res: Response, launch: typeof runTask) {
   res.status(201).json({ taskId: task.id })
 }
 
+function unknownStart(res: Response) {
+  res.status(503).json({ error: 'start outcome unknown' })
+}
+
 // GET /tasks — last 20
 tasksRouter.get('/', (req: Request, res: Response) => {
   const start = parseStart(req.query)
@@ -203,14 +213,21 @@ tasksRouter.get('/', (req: Request, res: Response) => {
     return
   }
   if (start) {
-    const id = findStartId(start)
-    if (!id) {
-      res.json([])
-      return
+    res.set('Cache-Control', 'no-store')
+    try {
+      const id = findStartId(start)
+      if (id === undefined) {
+        res.json([])
+        return
+      }
+      if (typeof id !== 'string' || !id) return unknownStart(res)
+      const rows = req.query.view === 'status' ? readTaskStatusList(db, id)
+        : req.query.view === 'list' ? readTaskPreviewList(db, id) : [getTask(id)]
+      if (rows.length !== 1 || rows[0]?.id !== id) return unknownStart(res)
+      res.json(rows)
+    } catch {
+      unknownStart(res)
     }
-    if (req.query.view === 'status') res.json(readTaskStatusList(db, id))
-    else if (req.query.view === 'list') res.json(readTaskPreviewList(db, id))
-    else res.json([getTask(id)])
     return
   }
   res.json(req.query.view === 'status' ? readTaskStatusList(db)

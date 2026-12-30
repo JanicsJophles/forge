@@ -129,9 +129,17 @@ export interface StartKey {
   startId: string
 }
 
-export function findStartId(key: StartKey) {
+function readStartId(key: StartKey) {
   return db.prepare('SELECT id FROM tasks WHERE start_scope = @startScope AND start_id = @startId')
-    .pluck().get(key) as string | undefined
+    .pluck().get(key) as string | null | undefined
+}
+
+// WAL readers can miss an in-flight admission. Confirm a miss under the
+// same lock as admission, while keeping known starts readable during writes.
+const confirmStart = db.transaction(readStartId)
+export function findStartId(key: StartKey) {
+  const id = readStartId(key)
+  return id === undefined ? confirmStart.immediate(key) : id
 }
 
 function findStart(key: StartKey) {
@@ -146,6 +154,7 @@ export const admitTask = db.transaction((task: AgentTask, limit: number) => {
   if (task.startId && task.startScope) {
     const existing = findStart({ startScope: task.startScope, startId: task.startId })
     if (existing) {
+      if (typeof existing.id !== 'string' || !existing.id) throw new Error('Invalid stored task id')
       if (existing.repo !== (task.workspace?.repo ?? task.repo) || existing.prompt !== task.prompt) {
         return { kind: 'conflict' } as const
       }

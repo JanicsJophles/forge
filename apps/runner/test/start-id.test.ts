@@ -5,6 +5,7 @@ import type { AddressInfo } from 'node:net'
 import { tmpdir } from 'node:os'
 import path from 'node:path'
 import { test } from 'node:test'
+import Database from 'better-sqlite3'
 import express from 'express'
 
 test('scoped task starts', async t => {
@@ -21,7 +22,10 @@ test('scoped task starts', async t => {
   const launches: string[] = []
   const app = express()
   app.use(express.json())
-  app.post('/tasks', (req, res) => postTask(req, res, async task => { launches.push(task.id) }))
+  app.post('/tasks', (req, res) => postTask(req, res, async task => {
+    launches.push(task.id)
+    if (req.get('X-Drop-Reply')) res.destroy()
+  }))
   app.use('/tasks', tasksRouter)
   const server = app.listen(0, '127.0.0.1')
   await new Promise<void>(resolve => server.once('listening', resolve))
@@ -120,5 +124,97 @@ test('scoped task starts', async t => {
     finish()
     assert.notDeepEqual(await post(legacy), first)
     assert.equal((await get({})).length, 5)
+  })
+
+  await t.test('a lost follow-up reply survives restart, lookup and concurrent retry', async () => {
+    finish()
+    const follow = { ...body, startId: 'follow_01', branch: 'topic', prompt: 'continue' }
+    const before = launches.length
+    await assert.rejects(fetch(url, {
+      method: 'POST', headers: { 'Content-Type': 'application/json', 'X-Drop-Reply': 'yes' },
+      body: JSON.stringify(follow),
+    }), TypeError)
+    assert.equal(launches.length, before + 1)
+    const taskId = launches[before]
+    execFileSync(process.execPath, ['--import', 'tsx', '--input-type=module', '-e', `
+      import assert from 'node:assert/strict'
+      import express from 'express'
+      import { tasksRouter, postTask } from '${new URL('../src/routes/tasks.ts', import.meta.url)}'
+      const app = express()
+      let launches = 0
+      app.use(express.json())
+      app.post('/tasks', (req, res) => postTask(req, res, async () => { launches++ }))
+      app.use('/tasks', tasksRouter)
+      const server = app.listen(0, '127.0.0.1')
+      await new Promise(resolve => server.once('listening', resolve))
+      const url = 'http://127.0.0.1:' + server.address().port + '/tasks'
+      const follow = ${JSON.stringify(follow)}
+      const rows = await (await fetch(url + '?' + new URLSearchParams({
+        startId: follow.startId, startScope: follow.startScope,
+      }))).json()
+      assert.deepEqual(rows.map(row => [row.id, row.status]), [['${taskId}', 'failed']])
+      await Promise.all([1, 2].map(async () => {
+        const response = await fetch(url, {
+          method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(follow),
+        })
+        assert.deepEqual(await response.json(), { taskId: '${taskId}' })
+      }))
+      assert.equal(launches, 0)
+      server.close()
+    `], { timeout: 10000 })
+  })
+
+  const unknown = { error: 'start outcome unknown' }
+  await t.test('an uncommitted start is never reported absent', async () => {
+    const pending = { ...key, startId: 'locked_1' }
+    const writer = new Database(db.name)
+    const timeout = db.pragma('busy_timeout', { simple: true })
+    try {
+      db.pragma('busy_timeout = 10')
+      writer.exec('BEGIN IMMEDIATE')
+      writer.prepare(`INSERT INTO tasks (id, repo, branch, prompt, start_scope, start_id)
+        VALUES ('pending', ?, '', 'test', ?, ?)`).run(repo, pending.startScope, pending.startId)
+      assert.equal((await get(key))[0].id, launches[0])
+      for (const view of ['status', 'list', 'detail']) {
+        assert.deepEqual(await get({ ...pending, view }, 503), unknown)
+      }
+      writer.exec('COMMIT')
+      assert.deepEqual((await get(pending)).map(row => row.id), ['pending'])
+    } finally {
+      writer.close()
+      db.pragma('busy_timeout = ' + timeout)
+    }
+  })
+
+  await t.test('a blocked admission returns unknown and launches nothing', async () => {
+    const writer = new Database(db.name)
+    const before = launches.length
+    const timeout = db.pragma('busy_timeout', { simple: true })
+    try {
+      db.pragma('busy_timeout = 10')
+      writer.exec('BEGIN IMMEDIATE')
+      assert.deepEqual(await post({ ...body, startId: 'blocked_1' }, 503), unknown)
+    } finally {
+      writer.close()
+      db.pragma('busy_timeout = ' + timeout)
+    }
+    assert.equal(launches.length, before)
+    assert.deepEqual(await get({ ...key, startId: 'blocked_1' }), [])
+  })
+
+  await t.test('a matching record without a usable task id is not a miss', async () => {
+    db.prepare(`INSERT INTO tasks (id, repo, branch, prompt, start_scope, start_id)
+      VALUES (NULL, ?, '', 'test', ?, 'broken_1')`).run(repo, key.startScope)
+    assert.deepEqual(await get({ ...key, startId: 'broken_1' }, 503), unknown)
+    assert.deepEqual(await post({ ...body, startId: 'broken_1' }, 503), unknown)
+  })
+
+  await t.test('unreadable records return unknown', async () => {
+    db.exec('ALTER TABLE tasks RENAME TO unavailable')
+    try {
+      assert.deepEqual(await get(key, 503), unknown)
+    } finally {
+      db.exec('ALTER TABLE unavailable RENAME TO tasks')
+    }
   })
 })
