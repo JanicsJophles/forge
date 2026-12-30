@@ -1,3 +1,4 @@
+import { watch, type FSWatcher } from 'node:fs'
 import os from 'node:os'
 import { spawn } from 'node:child_process'
 import type { EventEmitter } from 'node:events'
@@ -90,7 +91,7 @@ export async function runTask(task: RunnerTask, emitter: EventEmitter, credentia
   async function releaseWorkspace() {
     if (!task.workspace) return
     try {
-      const outcome = await finishWorkspace(workspaceLayout, task.id, task.workspace, identity)
+      const outcome = await finishWorkspace(workspaceLayout, task.id, task.workspace, identity, start)
       log(outcome.removed ? `[forge] workspace removed (${outcome.reason})\n`
         : `[forge] workspace kept at ${task.repo} (${outcome.reason})\n`)
     } catch (err: any) {
@@ -118,7 +119,7 @@ export async function runTask(task: RunnerTask, emitter: EventEmitter, credentia
       if (use && (use.exclusive || task.workspace)) throw new Error(COPY_IN_USE)
       if (task.workspace) {
         await createWorkspace(workspaceLayout, task.id, task.workspace, task.branch, identity)
-        if (provider === 'agy') start = await publicationBase(task.repo, identity)
+        if (provider === 'agy') start = await publicationBase(task.repo, identity, task.branch)
         log(`[forge] workspace ready: ${task.repo} on ${task.branch} from origin/${task.workspace.base}\n`)
       } else {
         const branch = await prepareCheckout(task.repo, task.checkout ?? {}, identity, !!use)
@@ -209,7 +210,14 @@ export async function runTask(task: RunnerTask, emitter: EventEmitter, credentia
   // A task that stops producing output, or finishes but never exits, is killed and reported instead of
   // sitting in `running` forever.
   const limits = watchdogLimits({ stallMinutes: task.stallMinutes, exitGraceMinutes: task.exitGraceMinutes })
-  const watchdog = new StallWatchdog(limits)
+  const watchdog = new StallWatchdog(limits, Date.now(), provider === 'agy')
+  let files: FSWatcher | undefined
+  if (provider === 'agy') {
+    try {
+      files = watch(task.repo, () => watchdog.output())
+      files.on('error', () => files?.close())
+    } catch { /* process liveness and the hard deadline still apply */ }
+  }
   let verdict: StallVerdict | null = null
   // Everything the agent has started, refreshed each tick: a shell orphaned when its parent exits is reparented
   // away from the agent's tree but still has to die with the task.
@@ -217,6 +225,7 @@ export async function runTask(task: RunnerTask, emitter: EventEmitter, credentia
   const watchdogTimer = setInterval(() => {
     if (proc.pid) seen = [...survivors(seen), ...processTree(proc.pid).filter(p => p.pid !== proc.pid)]
     if (verdict) return
+    if (provider === 'agy' && proc.exitCode === null && proc.signalCode === null) watchdog.output()
     verdict = watchdog.check()
     if (!verdict) return
     buffer += `[forge] watchdog: ${verdict.message}; killing the agent's process tree\n`
@@ -264,6 +273,7 @@ export async function runTask(task: RunnerTask, emitter: EventEmitter, credentia
   proc.on('close', async (code) => {
     if (settled) return
     settled = true
+    files?.close()
     clearInterval(watchdogTimer)
     void live.stop()
     // Final flush before wrapping up
@@ -347,6 +357,7 @@ export async function runTask(task: RunnerTask, emitter: EventEmitter, credentia
   proc.on('error', (err) => {
     if (settled) return
     settled = true
+    files?.close()
     clearInterval(watchdogTimer)
     void live.stop()
     if (flushTimer) clearInterval(flushTimer)

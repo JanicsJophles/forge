@@ -6,7 +6,7 @@
 //      background shell it started is still alive. On 2026-11-25 two tasks sat 23h this way: each had left an
 //      `until <condition>; do sleep 5; done` poll whose condition could never become true (one used
 //      `pgrep -f atlas-check.sh`, which matches its own command line).
-// The watchdog notices both from output timestamps alone, so it needs no knowledge of what the agent runs.
+// Gemini emits only a final answer, so its runner also reports process and file activity.
 
 export type StallKind = 'stalled' | 'lingering'
 
@@ -69,11 +69,11 @@ export class StallWatchdog {
   private lastOutputAt: number
   private resultAt: number | null = null
 
-  constructor(private readonly limits: WatchdogLimits, now: number = Date.now()) {
-    this.lastOutputAt = now
+  constructor(private readonly limits: WatchdogLimits, private readonly started = Date.now(), private readonly agy = false) {
+    this.lastOutputAt = started
   }
 
-  /** Any stdout or stderr from the agent. */
+  /** Output or another sign of life. Activity never extends the Gemini deadline. */
   output(now: number = Date.now()): void {
     this.lastOutputAt = now
     // Claude can print a result, get re-invoked by a finished background task, and print another one:
@@ -87,6 +87,8 @@ export class StallWatchdog {
   }
 
   check(now: number = Date.now()): StallVerdict | null {
+    if (this.agy && now - this.started >= MAX_WATCHDOG_MINUTES * 60_000)
+      return { kind: 'stalled', idleMs: now - this.lastOutputAt, message: 'agy reached the 24 hour time limit' }
     if (this.resultAt !== null && this.limits.exitGraceMs > 0) {
       const idleMs = now - this.resultAt
       if (idleMs >= this.limits.exitGraceMs) {

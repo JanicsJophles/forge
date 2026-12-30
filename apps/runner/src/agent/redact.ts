@@ -49,7 +49,7 @@ const RULES: Rule[] = [
 const JWT = /^eyJ[A-Za-z0-9_-]+\.[A-Za-z0-9_-]+\.[A-Za-z0-9_-]+$/
 const KNOWN = /^(?:sk-(?:ant-)?[A-Za-z0-9_-]{10,}|gh[pousr]_[A-Za-z0-9]{20,}|github_pat_[A-Za-z0-9_]{20,}|xox[abposr]-[A-Za-z0-9-]{10,}|(?:AKIA|ASIA)[0-9A-Z]{16}|atask_[A-Za-z0-9_-]{10,})/
 
-function maskKnown(text: string): string {
+export function maskKnown(text: string): string {
   return text
     .replace(/[A-Za-z0-9_.-]+/g, run => (run.length >= 20 && run.startsWith('eyJ') && JWT.test(run) ? MASK : run))
     .replace(/[A-Za-z0-9_-]+/g, run => (run.length >= 10 && KNOWN.test(run) ? MASK : run))

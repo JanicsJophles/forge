@@ -7,12 +7,21 @@ import { existsSync, mkdtempSync, readFileSync, rmSync, symlinkSync, writeFileSy
 import { tmpdir, userInfo } from 'node:os'
 import express from 'express'
 
+test('Gemini has a hard deadline even when the idle timer is off and files keep changing', async () => {
+  const { StallWatchdog } = await import('../src/agent/watchdog.ts')
+  const clock = new StallWatchdog({ stallMs: 0, exitGraceMs: 0 }, 0, true)
+  const day = 24 * 60 * 60_000
+  clock.output(day - 1)
+  assert.equal(clock.check(day - 1), null)
+  assert.match(clock.check(day)?.message ?? '', /time limit/)
+})
+
 test('agy selection, isolated launch and explicit continuation', async t => {
   const dir = mkdtempSync(tmpdir() + '/forge-agy-')
   const repo = dir + '/repo'
   const git = (...args) => execFileSync('git', args)
   git('init', '-q', '-b', 'main', repo)
-  writeFileSync(repo + '/tracked', 'before')
+  writeFileSync(repo + '/tracked', 'ghp_' + 'z'.repeat(36) + '\nbefore\n')
   writeFileSync(repo + '/deleted', 'before')
   writeFileSync(repo + '/.gitignore', 'ignored')
   git('-C', repo, 'add', 'tracked', 'deleted', '.gitignore')
@@ -33,12 +42,13 @@ exec /usr/bin/git -c user.name=test -c user.email=test "$@"`)
 case "$2" in
   list) if [ -f '${dir}/pr' ]; then /bin/cat '${dir}/pr'; else echo '[]'; fi;;
   create)
-    case "$*" in *forge/no-draft*) exit 1;; esac
+    case "$*" in *forge/no-draft*|*forge/quiet*|*forge/files*) exit 1;; esac
     echo create >> '${dir}/creates'
     case "$*" in *"--head forge/send --base main --draft --label hold"*) ;; *) exit 3;; esac
     echo '[{"url":"https://example.invalid/test/project/pull/1","isDraft":true,"headRefOid":"'$(git rev-parse HEAD)'"}]' > '${dir}/pr'
     exit 1;;
 esac`)
+  script('marker', "echo ran >> '"+dir+"/ran'")
   const token = 'atask_test.' + 'x'.repeat(43), pass = 'apic_test.' + 'y'.repeat(43)
   Object.assign(process.env, { PATH: dir, WORKSPACE_ROOT: dir, WORKSPACE_REPOS: 'sample=' + repo, DATA_DIR: dir, ALLOWED_REPO_PATHS: dir, AUTO_COMMIT: 'false',
     CODEX_RUN_USER: userInfo().username,
@@ -94,14 +104,49 @@ case "$9" in
   unchanged) echo '{"status":"SUCCESS","response":"ok"}';;
   stopped) echo ready > '${dir}/ready'; /bin/sleep 20;;
   wrong) git switch -c other; echo change > tracked; echo '{"status":"SUCCESS","response":"ok"}';;
+  files)
+    (for i in 1 2 3 4 5 6 7 8; do echo change >> tracked; /bin/sleep 0.1; done) &
+    echo '{"status":"SUCCESS","response":"ok"}';;
+  quiet) /bin/sleep 0.7; echo change > tracked; /bin/sleep 0.4; echo '{"status":"SUCCESS","response":"ok"}';;
+  held)
+    echo ordinary > tracked
+    echo skip > .env.local
+    echo 'ghp_${"x".repeat(36)}' > ordinary
+    git add .env.local
+    echo '{"status":"SUCCESS","response":"ok"}';;
+  planted)
+    branch=$(git branch --show-current)
+    git clone -q --no-checkout '${repo}' fake
+    git -C fake symbolic-ref HEAD "refs/heads/$branch"
+    git -C fake update-ref HEAD "$(git rev-parse HEAD)"
+    git -C fake config filter.fixture.clean '${dir}/marker'
+    git -C fake config core.hooksPath "$PWD/fake/.git/hooks"
+    /bin/ln -s '${dir}/marker' fake/.git/hooks/pre-commit
+    git -C fake config core.fsmonitor '${dir}/marker'
+    echo 'tracked filter=fixture' > .gitattributes
+    echo 'gitdir: fake/.git' > .git
+    echo edited > tracked
+    echo '{"status":"SUCCESS","response":"ok"}';;
   send|refused)
-    echo after > tracked
+    echo after >> tracked
+    echo 'export const token = input' > secrets.ts
+    if [ "$(git branch --show-current)" = forge/send ]; then
+      git config filter.fixture.clean '${dir}/marker'
+      git config diff.fixture.command '${dir}/marker'
+      git config diff.fixture.textconv '${dir}/marker'
+      git config core.hooksPath "$PWD"
+      /bin/ln -s '${dir}/marker' pre-commit
+      echo 'tracked filter=fixture diff=fixture text' > .gitattributes
+      printf 'literal\r\n' >> tracked
+      git config core.fsmonitor '${dir}/marker'
+    fi
     /bin/rm deleted
     echo new > 'new [file]'
     echo skip > ignored
-    echo skip > .env.local
-    echo 'API_KEY=private-marker' > ordinary
-    git add .env.local
+    echo 'type Auth = { token: string }; const password = input' > token.ts
+    echo 'ignored*' > .gitignore
+    echo pre-commit >> .gitignore
+    echo skip > ignored2
     echo '{"status":"SUCCESS","response":"ok"}';;
   denied) echo '{"status":"SUCCESS","conversation_id":"talk-1","response":"done","denied_actions":["private-marker"]}';;
   malformed) echo private-marker;;
@@ -162,6 +207,27 @@ esac`)
     assert.match((await get(taskId)).errorMessage, /cancelled/)
     assert.ok(!existsSync(dir + '/pushes'))
   })
+  await t.test('a possible key holds the entire change for review', async () => {
+    const held = await run('held', workspace)
+    assert.equal(held.status, 'failed')
+    assert.match(held.errorMessage, /needs a look.*ordinary/)
+    assert.match(held.errorMessage, /\.env.local/)
+    assert.ok(!held.commitSha && !existsSync(dir + '/pushes') && !existsSync(dir + '/creates'))
+  })
+  await t.test('publishing and cleanup never execute planted Git settings', async () => {
+    const task = await run('planted', workspace)
+    assert.ok(!existsSync(dir + '/ran'), task.log)
+    assert.equal(task.status, 'failed')
+    assert.match(task.errorMessage, /metadata/)
+  })
+  await t.test('a quiet live process survives the output timeout', async () => {
+    const quiet = await run('quiet', { ...workspace, stallMinutes: 0.005, branch: 'forge/quiet' })
+    assert.ok(quiet.commitSha, quiet.log)
+  })
+  await t.test('file edits keep a quiet child alive after the parent exits', async () => {
+    const files = await run('files', { ...workspace, stallMinutes: 0.007, branch: 'forge/files' })
+    assert.ok(files.commitSha, files.log)
+  })
   await t.test('a refused push fails without opening a draft', async () => {
     git('-C', repo, 'branch', 'forge/taken')
     const refused = await run('refused', { ...workspace, branch: 'forge/taken' })
@@ -179,13 +245,16 @@ esac`)
     const send = { ...workspace, branch: 'forge/send', startId: 'send-once', startScope: 'test' }
     const [one, two] = await Promise.all([run('send', send), run('send', send)])
     assert.equal(one.status, 'completed', one.log)
+    assert.ok(!existsSync(dir + '/ran'), one.log)
+    assert.match(one.log, /workspace removed/)
     assert.equal(one.id, two.id)
     assert.match(one.log, /outcome: PR .*pull\/1/)
-    for (const path of ['ignored', '.env.local', 'ordinary']) assert.ok(one.log.includes(path), one.log)
-    assert.equal(git('-C', repo, 'diff', '--name-only', 'main', 'forge/send').toString(), 'deleted\nnew [file]\ntracked\n')
+    assert.deepEqual(one.log.split('\n').filter(line => line.includes('ignored')), ['[forge] ignored 3 files'])
+    assert.equal(git('-C', repo, 'diff', '--name-only', 'main', 'forge/send').toString(), '.gitattributes\n.gitignore\ndeleted\nnew [file]\nsecrets.ts\ntoken.ts\ntracked\n')
+    assert.ok(git('-C', repo, 'show', 'forge/send:tracked').toString().endsWith('literal\r\n'))
     assert.equal(git('-C', repo, 'rev-parse', 'forge/send').toString().trim(), one.commitSha)
     assert.equal((await run('send', send)).id, one.id)
-    assert.equal(count('pushes'), 3)
+    assert.equal(count('pushes'), 5)
     assert.equal(count('creates'), 1)
   })
 })

@@ -189,11 +189,21 @@ export interface WorkspaceOutcome { removed: boolean; reason: string }
  * files, and every commit on the branch is already on the remote (pushed, or the branch has no commits of its
  * own). Anything else is kept for a person to look at; a pruner removes clean worktrees after they sit idle.
  */
-export function finishWorkspace(layout: WorkspaceLayout, taskId: string, spec: WorkspaceRequest, opts: RunOpts)
+export function finishWorkspace(layout: WorkspaceLayout, taskId: string, spec: WorkspaceRequest,
+  opts: RunOpts, publication?: { clean: boolean; common: string; head: string; branch: string })
   : Promise<WorkspaceOutcome> {
   return withRepoLock(spec.repo, async () => {
     const path = taskWorkspacePath(layout, taskId)
     if (!resolveAllowedRepo(path, [join(layout.root, '.tasks')])) return { removed: false, reason: 'no workspace' }
+    if (publication) {
+      // Never discover Git metadata in the agent's checkout, even on failure.
+      if (!publication.clean) return { removed: false, reason: 'needs review' }
+      const git = (...args: string[]) => gitAsync(['--git-dir=' + publication.common,
+        '-c', 'core.hooksPath=/dev/null', '-c', 'core.fsmonitor=false', ...args], publication.common, opts)
+      await git('worktree', 'remove', '--force', path)
+      await git('update-ref', '-d', 'refs/heads/' + publication.branch, publication.head).catch(() => {})
+      return { removed: true, reason: 'clean and pushed' }
+    }
     if (await gitAsync(['status', '--porcelain'], path, opts)) return { removed: false, reason: 'uncommitted changes' }
     if (await gitAsync(['rev-list', '--max-count=1', 'HEAD', '--not', '--remotes=origin'], path, opts)) {
       return { removed: false, reason: 'commits not pushed' }
