@@ -160,10 +160,11 @@ test('huge and awkward changes stay fast', () => {
   for (const [name, input] of cases) {
     let best = Infinity
     for (let i = 0; i < 3; i++) {
-      const start = performance.now()
+      const start = process.cpuUsage()
       changeLines(name, { file_path: 'a.ts', ...input })
-      best = Math.min(best, performance.now() - start)
+      const used = process.cpuUsage(start)
+      best = Math.min(best, (used.user + used.system) / 1000)
     }
-    assert.ok(best < 250, `${name}: ${best.toFixed(0)} ms`)
+    assert.ok(best < 250, `${name}: ${best.toFixed(0)} ms CPU`)
   }
 })
