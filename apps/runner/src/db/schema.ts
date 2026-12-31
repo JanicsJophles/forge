@@ -14,6 +14,10 @@ db.pragma('journal_mode = WAL')
 db.pragma('foreign_keys = ON')
 
 db.exec(`
+  CREATE TABLE IF NOT EXISTS agy_conversations (
+    task_id TEXT PRIMARY KEY REFERENCES tasks(id) ON DELETE CASCADE,
+    conversation_id TEXT NOT NULL
+  );
   CREATE TABLE IF NOT EXISTS tasks (
     id           TEXT PRIMARY KEY,
     repo         TEXT NOT NULL,
@@ -41,4 +45,16 @@ db.prepare(
    WHERE status IN ('queued', 'running')`
 ).run()
 
+const columns = db.prepare('PRAGMA table_info(tasks)').all() as { name: string }[]
+if (!columns.some(c => c.name === 'provider')) {
+  db.exec("ALTER TABLE tasks ADD COLUMN provider TEXT NOT NULL DEFAULT 'claude'")
+}
+if (!columns.some(c => c.name === 'auto_commit')) {
+  db.exec('ALTER TABLE tasks ADD COLUMN auto_commit INTEGER')
+}
+for (const column of ['workspace_repo', 'workspace_base', 'model', 'start_id', 'start_scope']) {
+  if (!columns.some(c => c.name === column)) db.exec(`ALTER TABLE tasks ADD COLUMN ${column} TEXT`)
+}
+db.exec(`CREATE UNIQUE INDEX IF NOT EXISTS tasks_start ON tasks(start_scope, start_id)
+  WHERE start_id IS NOT NULL`)
 console.log(`[db] SQLite open: ${DB_PATH}`)

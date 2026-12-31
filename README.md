@@ -114,7 +114,7 @@ All configuration is via environment variables (see [.env.example](apps/runner/.
 }
 ```
 
-Only `repo` and `prompt` are required. `branch` defaults to the repo's current branch.
+Only `repo` and `prompt` are required. The runner fetches `baseBranch` or the default branch from `origin` before starting. A task on either of those branches must contain its fetched tip, and the runner fast-forwards when safe. A different existing branch can keep its own history. Tasks can share a copy already on the requested branch and containing the fetched tip.
 
 ### SSE event types
 
