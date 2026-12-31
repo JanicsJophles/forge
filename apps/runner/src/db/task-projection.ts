@@ -37,12 +37,17 @@ export function readTaskProjection(db: Database.Database, id: string, view: Task
   return { ...row, read_projection_version: 1 }
 }
 
-/** Same last-20 ordering as /tasks, without loading prompts or logs into Node. */
+/** Every unfinished task, however old, and the 20 newest finished ones: newest first. */
+export const LISTED = `WHERE status NOT IN ('completed', 'failed') OR id IN (
+  SELECT id FROM tasks WHERE status IN ('completed', 'failed') ORDER BY created_at DESC LIMIT 20
+) ORDER BY created_at DESC`
+
+/** The same tasks as /tasks, without loading prompts or logs into Node. */
 export function readTaskStatusList(db: Database.Database, id?: string): Record<string, unknown>[] {
   const optional = optionalColumns(db)
   const rows = db.prepare(`SELECT id, repo, status, created_at AS createdAt,
     started_at AS startedAt, completed_at AS completedAt${optional}
-    FROM tasks ${id ? 'WHERE id = ?' : 'ORDER BY created_at DESC LIMIT 20'}`).all(id ? [id] : []) as Record<string, unknown>[]
+    FROM tasks ${id ? 'WHERE id = ?' : LISTED}`).all(id ? [id] : []) as Record<string, unknown>[]
   return rows.map(row => ({ ...row, read_projection_version: 1 }))
 }
 
@@ -59,7 +64,7 @@ export function readTaskPreviewList(db: Database.Database, id?: string): Record<
     substr(prompt, 1, ${PREVIEW_CHARS}) AS prompt, length(prompt) > ${PREVIEW_CHARS} AS prompt_truncated,
     substr(error_message, 1, 1024) AS errorMessage,
     length(COALESCE(log, '')) > 0 AS log_truncated${optional}
-    FROM tasks ${id ? 'WHERE id = ?' : 'ORDER BY created_at DESC LIMIT 20'}`).all(id ? [id] : []) as Record<string, unknown>[]
+    FROM tasks ${id ? 'WHERE id = ?' : LISTED}`).all(id ? [id] : []) as Record<string, unknown>[]
   return rows.map(row => ({ ...row, prompt_truncated: Boolean(row.prompt_truncated),
     log_truncated: Boolean(row.log_truncated), read_projection_version: 1 }))
 }

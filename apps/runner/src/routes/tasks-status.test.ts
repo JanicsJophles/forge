@@ -50,6 +50,13 @@ test('GET /tasks?view=status stays small and leaves the legacy list and task det
     const detail = await (await fetch(`${base}/tasks/one?view=status`)).json() as Record<string, unknown>
     assert.equal(detail.id, 'one')
     assert.equal(detail.log, undefined)
+    // 25 newer agents finish; the one still running stays in every list.
+    const add = db.prepare(`INSERT INTO tasks(id, repo, branch, prompt, status, log, created_at) VALUES (?, ?, 'main', 'x', ?, '', ?)`)
+    for (let i = 10; i < 35; i++) add.run(`done-${i}`, dir, i % 2 ? 'completed' : 'failed', `2099-01-01T00:00:${i}Z`)
+    for (const view of ['', '?view=status', '?view=list']) {
+      const ids = (await (await fetch(`${base}/tasks${view}`)).json() as { id: string }[]).map(row => row.id)
+      assert.deepEqual(ids, [...Array.from({ length: 20 }, (_, i) => `done-${34 - i}`), 'one'], view)
+    }
   } finally {
     server.closeAllConnections()
     await new Promise<void>((resolve, reject) => server.close(err => err ? reject(err) : resolve()))
