@@ -205,7 +205,7 @@ function unknownStart(res: Response) {
   res.status(503).json({ error: 'start outcome unknown' })
 }
 
-// GET /tasks — last 20
+// GET /tasks — every unfinished task and the 20 newest finished ones
 tasksRouter.get('/', (req: Request, res: Response) => {
   const start = parseStart(req.query)
   if (typeof start === 'string') {
@@ -231,7 +231,7 @@ tasksRouter.get('/', (req: Request, res: Response) => {
     return
   }
   res.json(req.query.view === 'status' ? readTaskStatusList(db)
-    : req.query.view === 'list' ? readTaskPreviewList(db) : listTasks(20))
+    : req.query.view === 'list' ? readTaskPreviewList(db) : listTasks())
 })
 
 // GET /tasks/:id — single task

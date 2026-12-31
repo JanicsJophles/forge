@@ -1,3 +1,4 @@
+import { LISTED } from './task-projection.js'
 import { db } from './schema.js'
 import type { TaskStatus } from '@forge/shared'
 import type { RunnerTask as AgentTask } from '../agent/workspace.js'
@@ -86,8 +87,8 @@ export function getTask(id: string): AgentTask | undefined {
   return row ? rowToTask(row) : undefined
 }
 
-export function listTasks(limit = 20): AgentTask[] {
-  const rows = db.prepare('SELECT * FROM tasks ORDER BY created_at DESC LIMIT ?').all(limit) as TaskRow[]
+export function listTasks(): AgentTask[] {
+  const rows = db.prepare(`SELECT * FROM tasks ${LISTED}`).all() as TaskRow[]
   return rows.map(rowToTask)
 }
 
