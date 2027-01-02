@@ -7,7 +7,7 @@ import type { CdpSession } from './cdp.js'
 export type Demand = 'idle' | 'pictures' | 'motion'
 export type Publish = (signal: AbortSignal, fail: () => void) => (jpeg: Buffer, captured: number) => boolean | void
 
-// One outstanding read while idle. Only an explicitly unsupported route selects the old, unconditional watcher.
+// One outstanding read while idle. A gateway that never opened the channel selects the old, unconditional watcher.
 // Active demand expires even if the connection silently stalls.
 export async function followDemand(origin: string, token: string, signal: AbortSignal,
   change: (mode: Demand) => void): Promise<void> {
@@ -23,7 +23,8 @@ export async function followDemand(origin: string, token: string, signal: AbortS
         signal: AbortSignal.any([signal, connection.signal]),
       })
       clearTimeout(expiry)
-      if (!negotiated && [404, 405, 501].includes(reply.status)) {
+      // A gateway without this route may refuse the pass before it ever looks for the route. Pictures check the pass themselves.
+      if (!negotiated && [401, 403, 404, 405, 501].includes(reply.status)) {
         if (!signal.aborted) change('pictures')
         return
       }

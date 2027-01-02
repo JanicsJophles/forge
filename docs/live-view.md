@@ -138,9 +138,9 @@ byte immediately and on changes. Renew active states every second. No separators
 
 Only request motion with an authorized viewer. Select pictures for workspaces requiring the existing recording
 workflow. An idle gateway needs no heartbeat. Active states expire after three seconds without renewal.
-Disconnects stop capture and retry the control connection after two seconds. A 401 or 403 ends the watch.
-An initial 404, 405 or 501 selects legacy snapshots for the task, including when nobody watches because those
-gateways have no viewer signal. Never use those responses for denied access.
+Disconnects stop capture and retry the control connection after two seconds. Once the channel was open, a 401 or
+403 ends the watch. Before that, 401, 403, 404, 405 and 501 all select legacy snapshots for the task: a gateway
+without this route may refuse the pass before it looks for the route, and each snapshot is checked on its own.
 
 Motion is a single streaming `POST /forge/task-media/motion`, content type `application/octet-stream`.
 Read records across arbitrary chunk boundaries. Each has a 4-byte unsigned big-endian JPEG length (up to

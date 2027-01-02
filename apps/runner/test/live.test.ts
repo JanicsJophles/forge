@@ -350,12 +350,17 @@ test('demand is idle until authorized, expires without renewal and only falls ba
       if (mode === 'idle') controller.abort()
     })
     assert.deepEqual(modes, ['motion', 'idle'])
-    status = 403
-    await followDemand(origin, 'sample', new AbortController().signal, mode => modes.push(mode))
-    assert.equal(modes.length, 2)
-    status = 404
-    await followDemand(origin, 'sample', new AbortController().signal, mode => modes.push(mode))
-    assert.deepEqual(modes, ['motion', 'idle', 'pictures'])
+    // A gateway from before this route answers 401 (its door is checked first) or 404. Both keep the pictures of today.
+    for (status of [401, 403, 404]) {
+      modes.length = 0
+      await followDemand(origin, 'sample', new AbortController().signal, mode => modes.push(mode))
+      assert.deepEqual(modes, ['pictures'])
+    }
+    // Once the channel was open, a refused pass ends the watch.
+    status = 200
+    modes.length = 0
+    await followDemand(origin, 'sample', new AbortController().signal, mode => { modes.push(mode); status = 401 })
+    assert.deepEqual(modes, ['motion', 'idle'])
   } finally {
     server.closeAllConnections()
     server.close()
