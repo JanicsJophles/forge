@@ -72,19 +72,21 @@ export function startLive(
   let watch: BrowserWatch | undefined
   let demand: Demand = 'idle'
   const pictures = { rootPid: pid, intervalMs: liveIntervalMs(env), onFrame, onMiss }
-  const change = (mode: Demand) => {
-    if (controller.signal.aborted || mode === demand) return
+  let retry: NodeJS.Timeout | undefined
+  const change = (mode: Demand, retrying = false) => {
+    if (controller.signal.aborted || (!retrying && mode === demand)) return
+    clearTimeout(retry)
     demand = mode
     watch?.stop()
     watch = undefined
     if (mode === 'idle') return
     const fallback = () => {
-      // Stay on pictures through renewals of this lease. A new viewer can try again.
       if (watch !== trial || controller.signal.aborted) return
       trial.stop()
       watch = new BrowserWatch(pictures)
       watch.start()
       void watch.tick()
+      retry = setTimeout(() => change('motion', true), 5000).unref()
     }
     const trial = new BrowserWatch({
       ...pictures,
@@ -101,6 +103,7 @@ export function startLive(
   let stopped: Promise<void> | null = null
   return {
     stop: () => stopped ??= (async () => {
+      clearTimeout(retry)
       controller.abort()
       watch?.stop()
       try {

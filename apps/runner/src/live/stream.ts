@@ -5,7 +5,7 @@ import { jpegSize } from './record.js'
 import type { CdpSession } from './cdp.js'
 
 export type Demand = 'idle' | 'pictures' | 'motion'
-export type Publish = (signal: AbortSignal, fail: () => void) => (jpeg: Buffer, captured: number) => void
+export type Publish = (signal: AbortSignal, fail: () => void) => (jpeg: Buffer, captured: number) => boolean | void
 
 // One outstanding read while idle. Only an explicitly unsupported route selects the old, unconditional watcher.
 // Active demand expires even if the connection silently stalls.
@@ -59,12 +59,17 @@ export function gatewayStream(origin: string, token: string): Publish {
       method: 'POST', signal, headers: { authorization: 'Bearer ' + token, 'content-type': 'application/octet-stream' },
     })
     request.on('error', fail).on('close', fail).on('response', res => { res.resume(); fail() })
-    request.setTimeout(1000, fail)
+    // Silence between paints is normal. Bound connection setup and each write separately.
+    const connecting = setTimeout(fail, 1000).unref()
+    request.on('socket', socket => {
+      if (socket.connecting) socket.once('connect', () => clearTimeout(connecting))
+      else clearTimeout(connecting)
+    })
     let writing = false
     let deadline: NodeJS.Timeout | undefined
-    signal.addEventListener('abort', () => clearTimeout(deadline), { once: true })
+    signal.addEventListener('abort', () => { clearTimeout(connecting); clearTimeout(deadline) }, { once: true })
     return (jpeg, captured) => {
-      if (writing || signal.aborted) return
+      if (writing || signal.aborted) return false
       const header = Buffer.alloc(12)
       header.writeUInt32BE(jpeg.length)
       header.writeBigUInt64BE(BigInt(captured), 4)
@@ -77,20 +82,91 @@ export function gatewayStream(origin: string, token: string): Publish {
 
 interface Frame { data: string; metadata: { timestamp: number }; sessionId: number }
 
-// Give a busy browser only a short trial. This measures delivery cadence, not the agent's actual test speed.
-// Err on the side of still pictures for sparse paints too. No page code or resources cross the boundary.
+const levels = [
+  { maxWidth: 1920, maxHeight: 1080, everyNthFrame: 1 },
+  { maxWidth: 1920, maxHeight: 1080, everyNthFrame: 2 },
+  { maxWidth: 1280, maxHeight: 720, everyNthFrame: 2 },
+  { maxWidth: 1280, maxHeight: 720, everyNthFrame: 4 },
+  { maxWidth: 1280, maxHeight: 720, everyNthFrame: 1 },
+]
+
+// Estimate time per source paint during motion only. A quiet page supplies no evidence of load.
+export class Pace {
+  level = 0
+  private last?: number
+  private elapsed = 0
+  private count = 0
+  private busy = 0
+  private good = 0
+
+  get resting() { return this.level === levels.length - 1 }
+
+  sample(time: number, busy: boolean): boolean {
+    if (this.resting) {
+      this.good = busy ? 0 : this.good + 1
+      // Probe periodically even if single-frame latency stays high.
+      if (this.good >= 5 || ++this.count >= 30) {
+        this.level--
+        this.good = this.count = 0
+      }
+      return true
+    }
+    const gap = time - (this.last ?? time)
+    this.last = time
+    const stride = levels[this.level].everyNthFrame
+    if (gap <= 0 || gap > 250 * stride) {
+      this.elapsed = this.count = this.busy = this.good = 0
+      return false
+    }
+    this.elapsed += gap
+    if (busy) this.busy++
+    if (++this.count < 8) return false
+    const mean = this.elapsed / this.count / stride
+    const previous = this.level
+    if ((mean > 1250 / 60 && mean < 50) || this.busy >= this.count / 4) {
+      this.level = Math.min(this.level + 1, levels.length - 1)
+      this.good = 0
+    } else if (mean < 19 && this.busy === 0 && this.level) {
+      if (++this.good >= 3) { this.level--; this.good = 0 }
+    } else this.good = 0
+    this.elapsed = this.count = this.busy = 0
+    if (previous === this.level) return false
+    this.last = undefined
+    return true
+  }
+}
+
 export function cast(session: CdpSession, publish: Publish, signal: AbortSignal, fail: () => void): void {
   if (signal.aborted) { session.close(); return }
-  let timeout = setTimeout(fail, 1000).unref()
-  signal.addEventListener('abort', () => { clearTimeout(timeout); session.close() }, { once: true })
+  const pace = new Pace()
   const write = publish(signal, fail)
-  // Ten intervals at 60 Hz take 167 ms. Allow about 4% jitter before yielding to the task.
-  let start = 0
-  let frames = 0
   let nextCapture = 0
   let pendingAcks = 0
+  let changing = false
+  // Keep quiet CDP sockets alive without requesting another paint. Bound unanswered commands.
+  let deadline: NodeJS.Timeout
+  const send = async (method: string, params?: Record<string, unknown>) => {
+    const timeout = setTimeout(fail, 1000).unref()
+    try { await session.send(method, params) } finally { clearTimeout(timeout) }
+  }
+  const ping = () => {
+    void send('Browser.getVersion').then(healthy).catch(fail)
+  }
+  const healthy = () => {
+    if (signal.aborted || changing || pendingAcks) return
+    clearTimeout(deadline)
+    deadline = setTimeout(ping, 750).unref()
+  }
+  signal.addEventListener('abort', () => { clearTimeout(deadline); session.close() }, { once: true })
+
+  const start = async () => {
+    changing = true
+    await send('Page.startScreencast', { format: 'jpeg', quality: 78, ...levels[pace.level] })
+    changing = false
+    healthy()
+  }
   const next = () => {
-    void session.once<Frame>('Page.screencastFrame').then(frame => {
+    void session.once<Frame>('Page.screencastFrame').then(async frame => {
       if (signal.aborted) return
       const captured = Math.round(frame.metadata.timestamp * 1000)
       const age = Date.now() - captured
@@ -98,25 +174,25 @@ export function cast(session: CdpSession, publish: Publish, signal: AbortSignal,
       const jpeg = Buffer.from(frame.data, 'base64')
       const size = jpegSize(jpeg)
       if (!size || !size.width || !size.height || size.width > 1920 || size.height > 1080 || jpeg.length > 512 * 1024) return fail()
-      if (!start) start = captured
-      else if (++frames >= 10) {
-        if (captured - start > 174) return fail()
-        start = captured
-        frames = 0
-      }
-      clearTimeout(timeout)
-      timeout = setTimeout(fail, 750).unref()
+      let busy = age > 100
       if (captured >= nextCapture - 2) {
-        write(jpeg, captured)
+        busy = write(jpeg, captured) === false || busy
         nextCapture = Math.max(nextCapture + 1000 / 60, captured)
       }
       if (++pendingAcks > 4) return fail()
       next()
-      return session.send('Page.screencastFrameAck', { sessionId: frame.sessionId }).then(() => { pendingAcks-- })
+      const adjust = !changing && pace.sample(captured, busy || (pace.resting && age > 25))
+      if (adjust) changing = true
+      await send('Page.screencastFrameAck', { sessionId: frame.sessionId })
+      pendingAcks--
+      healthy()
+      if (adjust && !signal.aborted) {
+        await send('Page.stopScreencast')
+        if (pace.resting) await delay(300, undefined, { signal, ref: false })
+        if (!signal.aborted) await start()
+      }
     }).catch(fail)
   }
   next()
-  void session.send('Page.startScreencast', {
-    format: 'jpeg', quality: 78, maxWidth: 1920, maxHeight: 1080, everyNthFrame: 1,
-  }).catch(fail)
+  void start().catch(fail)
 }

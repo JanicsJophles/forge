@@ -134,7 +134,7 @@ byte immediately and on changes. Renew active states every second. No separators
 | --- | --- |
 | `0` | Stop watching. Only the demand connection remains open. |
 | `1` | Use the existing picture endpoint and recording policy. |
-| `2` | Try motion, then stay on pictures if the trial fails until demand changes. |
+| `2` | Stream motion. On failure send pictures temporarily and retry motion after five seconds. |
 
 Only request motion with an authorized viewer. Select pictures for workspaces requiring the existing recording
 workflow. An idle gateway needs no heartbeat. Active states expire after three seconds without renewal.
@@ -146,9 +146,17 @@ Motion is a single streaming `POST /forge/task-media/motion`, content type `appl
 Read records across arbitrary chunk boundaries. Each has a 4-byte unsigned big-endian JPEG length (up to
 512 KiB), 8-byte unsigned big-endian capture time (Unix milliseconds), then exactly that many JPEG bytes.
 Use the JPEG dimensions, at most 1920 by 1080. Keep the upload open. A response or interruption ends motion.
-Discard partial records on close. The sender skips frames while a write is pending and falls back for blocked
-writes, stale frames, sparse paints or fewer than ten frame intervals in 174 ms. This cadence check cannot
-guarantee a particular CPU budget. No additional encoder runs.
+Discard partial records on close. The sender skips frames during a pending write. A blocked write (500 ms),
+invalid or stale frame (over 250 ms), lost browser or failed command interrupts motion. A quiet page keeps
+its session open with a read-only browser health check. Idle demand cancels retries.
+
+Start at native size capped at 1080p and 60 fps. When busy, sample every second paint, then limit the same
+cadence to 1280 by 720, then sample every fourth paint. Under persistent pressure release capture for 300 ms
+between samples on the same upload. Probe for recovery and climb one step at a time. Dimensions may change
+within a POST. Eight intervals estimate paint time relative to 60 Hz, accounting for skipped paints. More
+than 25% extra time or repeated late or blocked deliveries triggers a reduction. Sparse paints alone do not.
+Three healthy windows allow an increase. This estimates pressure, not actual task slowdown. No page scripts
+or additional encoder run.
 
 The gateway must bind both routes to the pass's run, enforce task and private-note visibility on every
 subscription and revocation, and stop forwarding immediately on loss of access. Keep only the latest frame

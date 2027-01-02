@@ -396,7 +396,7 @@ test('one motion upload carries length, capture time and JPEG across arbitrary H
   }
 })
 
-test('motion drops back on a slow browser, oversized or stale frames, and stops on viewer departure', async () => {
+test('motion survives slow paints, rejects oversized or stale frames, and stops on departure', async () => {
   const { cast } = await import('../src/live/stream.js')
   for (const reason of ['slow', 'large', 'stale', 'leave']) {
     const controller = new AbortController()
@@ -410,15 +410,55 @@ test('motion drops back on a slow browser, oversized or stale frames, and stops 
       close: () => { closed = true },
     }, () => () => { written++ }, controller.signal, () => { failed++; controller.abort() })
     const data = Buffer.from([255, 216, 255, 192, 0, 11, 8, 4, 56, 7, 128, 1, 1, 0, 0, 255, 217]).toString('base64')
-    const start = Date.now() - 200
+    const start = Date.now() - 180
     for (let i = 0; i <= 10 && !closed; i++) {
       if (reason === 'leave') controller.abort()
       emit({ data: reason === 'large' ? 'a'.repeat(700001) : data, sessionId: 1,
         metadata: { timestamp: reason === 'stale' ? 1 : (start + i * 20) / 1000 } })
       await new Promise<void>(done => setImmediate(done))
     }
-    assert.equal(closed, true, reason)
-    assert.equal(failed, reason === 'leave' ? 0 : 1)
-    assert.equal(written, reason === 'slow' ? 10 : 0)
+    assert.equal(closed, reason !== 'slow', reason)
+    controller.abort()
+    assert.equal(failed, reason === 'leave' || reason === 'slow' ? 0 : 1)
+    assert.equal(written, reason === 'slow' ? 11 : 0)
   }
+})
+
+test('pace ignores sparse paints and modest slowdown, reduces fps before size and recovers in order', async () => {
+  const { Pace } = await import('../src/live/stream.js')
+  const pace = new Pace()
+  let time = 0
+  const feed = (gap: number, count: number, blocked = false) => {
+    for (let i = 0; i < count; i++) pace.sample(time += gap, blocked)
+    return pace.level
+  }
+  assert.equal(feed(1000, 20), 0)
+  assert.equal(feed(100, 16), 0)
+  assert.equal(feed(20, 16), 0)
+  assert.equal(feed(24, 8), 1)
+  assert.equal(feed(48, 9), 2)
+  assert.equal(feed(34, 9, true), 3)
+  assert.equal(feed(96, 9), 4)
+  assert.equal(feed(350, 5), 3)
+  assert.equal(feed(68, 25), 2)
+  assert.equal(feed(34, 25), 1)
+  assert.equal(feed(34, 25), 0)
+})
+
+test('a still browser keeps its session and responds to a health check without new frames', async () => {
+  const { cast } = await import('../src/live/stream.js')
+  const controller = new AbortController()
+  const commands: string[] = []
+  let failed = false
+  cast({
+    once: () => new Promise(() => {}),
+    send: async <T>(method: string) => { commands.push(method); return {} as T },
+    close: () => {},
+  }, () => () => assert.fail('no frames'), controller.signal, () => { failed = true })
+  await new Promise(resolve => setTimeout(resolve, 1100))
+  controller.abort()
+  assert.equal(failed, false)
+  assert.equal(commands[0], 'Page.startScreencast')
+  assert.ok(commands.includes('Browser.getVersion'))
+  assert.ok(!commands.includes('Page.stopScreencast'))
 })
