@@ -329,3 +329,96 @@ test('a browser seen in the instant before it became one is still found', async 
   await watch.tick()
   assert.equal(frames.length, 1)
 })
+
+test('demand is idle until authorized, expires without renewal and only falls back for an unsupported route', async () => {
+  const { followDemand } = await import('../src/live/stream.js')
+  let status = 200
+  const server = createServer((req, res) => {
+    assert.equal(req.url, '/forge/task-media/demand')
+    assert.equal(req.headers.authorization, 'Bearer sample')
+    res.writeHead(status, { 'content-type': 'application/octet-stream' })
+    if (status === 200) res.write('2')
+    else res.end()
+  })
+  await new Promise<void>(done => server.listen(0, '127.0.0.1', done))
+  const origin = 'http://127.0.0.1:' + (server.address() as { port: number }).port
+  try {
+    const modes: string[] = []
+    const controller = new AbortController()
+    await followDemand(origin, 'sample', controller.signal, mode => {
+      modes.push(mode)
+      if (mode === 'idle') controller.abort()
+    })
+    assert.deepEqual(modes, ['motion', 'idle'])
+    status = 403
+    await followDemand(origin, 'sample', new AbortController().signal, mode => modes.push(mode))
+    assert.equal(modes.length, 2)
+    status = 404
+    await followDemand(origin, 'sample', new AbortController().signal, mode => modes.push(mode))
+    assert.deepEqual(modes, ['motion', 'idle', 'pictures'])
+  } finally {
+    server.closeAllConnections()
+    server.close()
+  }
+})
+
+test('one motion upload carries length, capture time and JPEG across arbitrary HTTP chunks', async () => {
+  const { gatewayStream } = await import('../src/live/stream.js')
+  const controller = new AbortController()
+  const payload = jpeg(70000)
+  const chunks: Buffer[] = []
+  const server = createServer()
+  await new Promise<void>(done => server.listen(0, '127.0.0.1', done))
+  try {
+    const received = new Promise<void>((resolve, reject) => {
+      server.on('request', req => {
+        assert.equal(req.url, '/forge/task-media/motion')
+        assert.equal(req.headers.authorization, 'Bearer sample')
+        req.on('data', chunk => {
+          chunks.push(chunk)
+          if (Buffer.concat(chunks).length === payload.length + 12) resolve()
+        })
+      })
+      const origin = 'http://127.0.0.1:' + (server.address() as { port: number }).port
+      const write = gatewayStream(origin, 'sample')(controller.signal, reject)
+      write(payload, 1700000000000)
+      write(payload, 1700000000001)
+    })
+    await received
+    const bytes = Buffer.concat(chunks)
+    assert.equal(bytes.readUInt32BE(), payload.length)
+    assert.equal(bytes.readBigUInt64BE(4), 1700000000000n)
+    assert.deepEqual(bytes.subarray(12), payload)
+  } finally {
+    controller.abort()
+    server.closeAllConnections()
+    server.close()
+  }
+})
+
+test('motion drops back on a slow browser, oversized or stale frames, and stops on viewer departure', async () => {
+  const { cast } = await import('../src/live/stream.js')
+  for (const reason of ['slow', 'large', 'stale', 'leave']) {
+    const controller = new AbortController()
+    let closed = false
+    let emit!: (value: unknown) => void
+    let written = 0
+    let failed = 0
+    cast({
+      once: <T>() => new Promise<T>(resolve => { emit = value => resolve(value as T) }),
+      send: async <T>() => ({} as T),
+      close: () => { closed = true },
+    }, () => () => { written++ }, controller.signal, () => { failed++; controller.abort() })
+    const data = Buffer.from([255, 216, 255, 192, 0, 11, 8, 4, 56, 7, 128, 1, 1, 0, 0, 255, 217]).toString('base64')
+    const start = Date.now() - 200
+    for (let i = 0; i <= 10 && !closed; i++) {
+      if (reason === 'leave') controller.abort()
+      emit({ data: reason === 'large' ? 'a'.repeat(700001) : data, sessionId: 1,
+        metadata: { timestamp: reason === 'stale' ? 1 : (start + i * 20) / 1000 } })
+      await new Promise<void>(done => setImmediate(done))
+    }
+    assert.equal(closed, true, reason)
+    assert.equal(failed, reason === 'leave' ? 0 : 1)
+    assert.equal(written, reason === 'slow' ? 10 : 0)
+  }
+})

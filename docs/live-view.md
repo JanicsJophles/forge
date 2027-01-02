@@ -122,3 +122,37 @@ The phone is an emulator on another host. It plugs into the same path at one poi
 
 Not possible on this runner. An iOS simulator needs a Mac and agents run on Linux. There is nothing to plug in
 until agents can run on a Mac; Atlas shows no iOS view.
+
+## Viewer-controlled motion (requires gateway support)
+
+With live view enabled the runner first opens one authenticated `GET /forge/task-media/demand` per task.
+Both new routes use the same bearer pass as pictures. The gateway must flush 200 headers within five seconds,
+with `Content-Type: application/octet-stream`, no buffering and no caching. Send the current state as one ASCII
+byte immediately and on changes. Renew active states every second. No separators.
+
+| Byte | Runner behavior |
+| --- | --- |
+| `0` | Stop watching. Only the demand connection remains open. |
+| `1` | Use the existing picture endpoint and recording policy. |
+| `2` | Try motion, then stay on pictures if the trial fails until demand changes. |
+
+Only request motion with an authorized viewer. Select pictures for workspaces requiring the existing recording
+workflow. An idle gateway needs no heartbeat. Active states expire after three seconds without renewal.
+Disconnects stop capture and retry the control connection after two seconds. A 401 or 403 ends the watch.
+An initial 404, 405 or 501 selects legacy snapshots for the task, including when nobody watches because those
+gateways have no viewer signal. Never use those responses for denied access.
+
+Motion is a single streaming `POST /forge/task-media/motion`, content type `application/octet-stream`.
+Read records across arbitrary chunk boundaries. Each has a 4-byte unsigned big-endian JPEG length (up to
+512 KiB), 8-byte unsigned big-endian capture time (Unix milliseconds), then exactly that many JPEG bytes.
+Use the JPEG dimensions, at most 1920 by 1080. Keep the upload open. A response or interruption ends motion.
+Discard partial records on close. The sender skips frames while a write is pending and falls back for blocked
+writes, stale frames, sparse paints or fewer than ten frame intervals in 174 ms. This cadence check cannot
+guarantee a particular CPU budget. No additional encoder runs.
+
+The gateway must bind both routes to the pass's run, enforce task and private-note visibility on every
+subscription and revocation, and stop forwarding immediately on loss of access. Keep only the latest frame
+in memory. Relay to authorized subscribers over a binary connection, with no history or slow-client queue.
+The page should subscribe only while visible, decode as JPEG, preserve aspect ratio, discard superseded
+frames, and remove the live indicator within a second of the last fresh capture. Resume timestamped snapshot
+polling on interruption. Do not display an old snapshot as live.

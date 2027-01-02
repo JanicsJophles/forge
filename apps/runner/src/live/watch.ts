@@ -2,6 +2,7 @@ import { execFileSync } from 'node:child_process'
 import { readFileSync } from 'node:fs'
 import path from 'node:path'
 import { listProcesses, processTree, type Proc } from '../agent/proctree.js'
+import { cast, type Publish } from './stream.js'
 import { getJson, openSession, type PageTarget } from './cdp.js'
 
 // The live view: every few seconds, find a Chromium the agent's own process tree is running, ask it for a small
@@ -79,17 +80,22 @@ function showable(target: PageTarget): boolean {
   return target.type === 'page' && !!target.webSocketDebuggerUrl && /^(?:https?|file):/.test(target.url)
 }
 
+async function pageSession(port: number) {
+  const targets = await getJson<PageTarget[]>(port, '/json/list', STEP_TIMEOUT_MS)
+  const page = Array.isArray(targets) ? targets.find(showable) : undefined
+  if (!page) return null
+  // Only the path is taken from what the browser says; the address stays 127.0.0.1.
+  return openSession(port, new URL(page.webSocketDebuggerUrl as string).pathname, STEP_TIMEOUT_MS, 4 * MAX_FRAME_BYTES)
+}
+
 /**
  * One small JPEG of the first real page of the browser on `port`, or null. The screencast is asked for a single
  * frame because it scales in the browser (no large picture is ever made); a page that paints nothing new in time
  * is asked for a plain screenshot instead.
  */
 export async function capture(port: number): Promise<Buffer | null> {
-  const targets = await getJson<PageTarget[]>(port, '/json/list', STEP_TIMEOUT_MS)
-  const page = Array.isArray(targets) ? targets.find(showable) : undefined
-  if (!page) return null
-  // Only the path is taken from what the browser says; the address stays 127.0.0.1.
-  const session = await openSession(port, new URL(page.webSocketDebuggerUrl as string).pathname, STEP_TIMEOUT_MS, 4 * MAX_FRAME_BYTES)
+  const session = await pageSession(port)
+  if (!session) return null
   try {
     const frame = session.once<{ data: string; sessionId: number }>('Page.screencastFrame')
     await session.send('Page.startScreencast', { format: 'jpeg', quality: QUALITY, maxWidth: WIDTH, maxHeight: HEIGHT, everyNthFrame: 1 })
@@ -110,6 +116,7 @@ export interface WatchOptions {
   /** The agent's process: only browsers under it are looked at. */
   rootPid: number
   intervalMs?: number
+  motion?: { publish: Publish; fallback: () => void }
   /** Each picture, in order. A rejection only skips that picture. */
   onFrame: (jpeg: Buffer) => void | Promise<void>
   /** Called when a browser that was being shown is gone. */
@@ -124,6 +131,7 @@ export interface WatchOptions {
 
 export class BrowserWatch {
   private timer: ReturnType<typeof setInterval> | null = null
+  private readonly controller = new AbortController()
   private busy = false
   private stopped = false
   /** What each process turned out to be, so a command line is read once per process, not once per tick. */
@@ -143,6 +151,7 @@ export class BrowserWatch {
 
   stop(): void {
     this.stopped = true
+    this.controller.abort()
     if (this.timer) clearInterval(this.timer)
     this.timer = null
   }
@@ -176,11 +185,25 @@ export class BrowserWatch {
     try {
       let shown: Browser | null = null
       const browsers = this.browsers().slice(0, 4)
+      const motion = this.options.motion
+      if (motion && this.current) {
+        // Object identity includes the process start time through the cache key.
+        if (!browsers.includes(this.current)) motion.fallback()
+        return
+      }
       const miss = this.options.onMiss
       if (!browsers.length) miss?.('no browser under the agent')
       for (const browser of browsers) {
         const port = chosenPort(browser)
         if (!port) { miss?.(`browser ${browser.pid}: no port yet`); continue }
+        if (motion) {
+          const session = await pageSession(port).catch(() => null)
+          if (this.stopped) { session?.close(); return }
+          if (!session) continue
+          this.current = browser
+          cast(session, motion.publish, this.controller.signal, motion.fallback)
+          return
+        }
         const jpeg = await (this.options.take ?? capture)(port).catch((error: unknown) => { miss?.(`browser ${browser.pid}: ${error instanceof Error ? error.message : 'failed'}`); return null })
         if (this.stopped) return
         if (!jpeg) { miss?.(`browser ${browser.pid}: no page to show`); continue }
@@ -191,7 +214,7 @@ export class BrowserWatch {
       }
       if (!shown && this.current) this.options.onGone?.()
       this.current = shown
-    } catch { /* no picture this time */ } finally {
+    } catch { this.options.motion?.fallback() } finally {
       this.busy = false
     }
   }
