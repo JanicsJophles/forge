@@ -122,3 +122,45 @@ The phone is an emulator on another host. It plugs into the same path at one poi
 
 Not possible on this runner. An iOS simulator needs a Mac and agents run on Linux. There is nothing to plug in
 until agents can run on a Mac; Atlas shows no iOS view.
+
+## Viewer-controlled motion (requires gateway support)
+
+With live view enabled the runner first opens one authenticated `GET /forge/task-media/demand` per task.
+Both new routes use the same bearer pass as pictures. The gateway must flush 200 headers within five seconds,
+with `Content-Type: application/octet-stream`, no buffering and no caching. Send the current state as one ASCII
+byte immediately and on changes. Renew active states every second. No separators.
+
+| Byte | Runner behavior |
+| --- | --- |
+| `0` | Stop watching. Only the demand connection remains open. |
+| `1` | Use the existing picture endpoint and recording policy. |
+| `2` | Stream motion. On failure send pictures temporarily and retry motion after five seconds. |
+
+Only request motion with an authorized viewer. Select pictures for workspaces requiring the existing recording
+workflow. An idle gateway needs no heartbeat. Active states expire after three seconds without renewal.
+Disconnects stop capture and retry the control connection after two seconds. Once the channel was open, a 401 or
+403 ends the watch. Before that, 401, 403, 404, 405 and 501 all select legacy snapshots for the task: a gateway
+without this route may refuse the pass before it looks for the route, and each snapshot is checked on its own.
+
+Motion is a single streaming `POST /forge/task-media/motion`, content type `application/octet-stream`.
+Read records across arbitrary chunk boundaries. Each has a 4-byte unsigned big-endian JPEG length (up to
+512 KiB), 8-byte unsigned big-endian capture time (Unix milliseconds), then exactly that many JPEG bytes.
+Use the JPEG dimensions, at most 1920 by 1080. Keep the upload open. A response or interruption ends motion.
+Discard partial records on close. The sender skips frames during a pending write. A blocked write (500 ms),
+invalid or stale frame (over 250 ms), lost browser or failed command interrupts motion. A quiet page keeps
+its session open with a read-only browser health check. Idle demand cancels retries.
+
+Start at native size capped at 1080p and 60 fps. When busy, sample every second paint, then limit the same
+cadence to 1280 by 720, then sample every fourth paint. Under persistent pressure release capture for 300 ms
+between samples on the same upload. Probe for recovery and climb one step at a time. Dimensions may change
+within a POST. Eight intervals estimate paint time relative to 60 Hz, accounting for skipped paints. More
+than 25% extra time or repeated late or blocked deliveries triggers a reduction. Sparse paints alone do not.
+Three healthy windows allow an increase. This estimates pressure, not actual task slowdown. No page scripts
+or additional encoder run.
+
+The gateway must bind both routes to the pass's run, enforce task and private-note visibility on every
+subscription and revocation, and stop forwarding immediately on loss of access. Keep only the latest frame
+in memory. Relay to authorized subscribers over a binary connection, with no history or slow-client queue.
+The page should subscribe only while visible, decode as JPEG, preserve aspect ratio, discard superseded
+frames, and remove the live indicator within a second of the last fresh capture. Resume timestamped snapshot
+polling on interruption. Do not display an old snapshot as live.

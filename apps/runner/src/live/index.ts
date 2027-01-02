@@ -2,6 +2,7 @@ import os from 'node:os'
 import { installPreload, nodeOptions, probePreload, type Identity } from './preload.js'
 import { encoderOf, findFfmpeg, Recorder } from './record.js'
 import { gatewayOrigin, gatewaySender, type Sender } from './send.js'
+import { followDemand, gatewayStream, type Demand } from './stream.js'
 import { BrowserWatch } from './watch.js'
 
 // Live view of what an agent is testing (ATL-382). Off unless the runner's environment says FORGE_LIVE_VIEW=on, so
@@ -55,9 +56,10 @@ export function startLive(
   // The recording is the same pictures, kept. It starts with the first picture the gateway says to record.
   let recorder: Recorder | null = null
   let looked = false
+  const controller = new AbortController()
   const onFrame = async (jpeg: Buffer): Promise<void> => {
     const { record } = await to.live(jpeg)
-    if (!record || !recordingAllowed(env)) return
+    if (controller.signal.aborted || !record || !recordingAllowed(env)) return
     if (!looked) {
       looked = true
       const found = ffmpeg === undefined ? findFfmpeg(env, homes) : ffmpeg
@@ -67,12 +69,43 @@ export function startLive(
     }
     recorder?.add(jpeg)
   }
-  const watch = new BrowserWatch({ rootPid: pid, intervalMs: liveIntervalMs(env), onFrame, onMiss })
-  watch.start()
+  let watch: BrowserWatch | undefined
+  let demand: Demand = 'idle'
+  const pictures = { rootPid: pid, intervalMs: liveIntervalMs(env), onFrame, onMiss }
+  let retry: NodeJS.Timeout | undefined
+  const change = (mode: Demand, retrying = false) => {
+    if (controller.signal.aborted || (!retrying && mode === demand)) return
+    clearTimeout(retry)
+    demand = mode
+    watch?.stop()
+    watch = undefined
+    if (mode === 'idle') return
+    const fallback = () => {
+      if (watch !== trial || controller.signal.aborted) return
+      trial.stop()
+      watch = new BrowserWatch(pictures)
+      watch.start()
+      void watch.tick()
+      retry = setTimeout(() => change('motion', true), 5000).unref()
+    }
+    const trial = new BrowserWatch({
+      ...pictures,
+      ...(mode === 'motion' && {
+        intervalMs: 1000, motion: { publish: gatewayStream(origin, token), fallback },
+      }),
+    })
+    watch = trial
+    trial.start()
+    if (mode === 'motion') void trial.tick()
+  }
+  if (sender) change('pictures')
+  else void followDemand(origin, token, controller.signal, change)
   let stopped: Promise<void> | null = null
   return {
     stop: () => stopped ??= (async () => {
-      watch.stop()
+      clearTimeout(retry)
+      controller.abort()
+      watch?.stop()
       try {
         const video = await recorder?.finish()
         if (video) await to.keep(video, 'video/webm', 'Recording of the tests', 'recording')

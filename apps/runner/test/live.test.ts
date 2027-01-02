@@ -329,3 +329,141 @@ test('a browser seen in the instant before it became one is still found', async 
   await watch.tick()
   assert.equal(frames.length, 1)
 })
+
+test('demand is idle until authorized, expires without renewal and only falls back for an unsupported route', async () => {
+  const { followDemand } = await import('../src/live/stream.js')
+  let status = 200
+  const server = createServer((req, res) => {
+    assert.equal(req.url, '/forge/task-media/demand')
+    assert.equal(req.headers.authorization, 'Bearer sample')
+    res.writeHead(status, { 'content-type': 'application/octet-stream' })
+    if (status === 200) res.write('2')
+    else res.end()
+  })
+  await new Promise<void>(done => server.listen(0, '127.0.0.1', done))
+  const origin = 'http://127.0.0.1:' + (server.address() as { port: number }).port
+  try {
+    const modes: string[] = []
+    const controller = new AbortController()
+    await followDemand(origin, 'sample', controller.signal, mode => {
+      modes.push(mode)
+      if (mode === 'idle') controller.abort()
+    })
+    assert.deepEqual(modes, ['motion', 'idle'])
+    // A gateway from before this route answers 401 (its door is checked first) or 404. Both keep the pictures of today.
+    for (status of [401, 403, 404]) {
+      modes.length = 0
+      await followDemand(origin, 'sample', new AbortController().signal, mode => modes.push(mode))
+      assert.deepEqual(modes, ['pictures'])
+    }
+    // Once the channel was open, a refused pass ends the watch.
+    status = 200
+    modes.length = 0
+    await followDemand(origin, 'sample', new AbortController().signal, mode => { modes.push(mode); status = 401 })
+    assert.deepEqual(modes, ['motion', 'idle'])
+  } finally {
+    server.closeAllConnections()
+    server.close()
+  }
+})
+
+test('one motion upload carries length, capture time and JPEG across arbitrary HTTP chunks', async () => {
+  const { gatewayStream } = await import('../src/live/stream.js')
+  const controller = new AbortController()
+  const payload = jpeg(70000)
+  const chunks: Buffer[] = []
+  const server = createServer()
+  await new Promise<void>(done => server.listen(0, '127.0.0.1', done))
+  try {
+    const received = new Promise<void>((resolve, reject) => {
+      server.on('request', req => {
+        assert.equal(req.url, '/forge/task-media/motion')
+        assert.equal(req.headers.authorization, 'Bearer sample')
+        req.on('data', chunk => {
+          chunks.push(chunk)
+          if (Buffer.concat(chunks).length === payload.length + 12) resolve()
+        })
+      })
+      const origin = 'http://127.0.0.1:' + (server.address() as { port: number }).port
+      const write = gatewayStream(origin, 'sample')(controller.signal, reject)
+      write(payload, 1700000000000)
+      write(payload, 1700000000001)
+    })
+    await received
+    const bytes = Buffer.concat(chunks)
+    assert.equal(bytes.readUInt32BE(), payload.length)
+    assert.equal(bytes.readBigUInt64BE(4), 1700000000000n)
+    assert.deepEqual(bytes.subarray(12), payload)
+  } finally {
+    controller.abort()
+    server.closeAllConnections()
+    server.close()
+  }
+})
+
+test('motion survives slow paints, rejects oversized or stale frames, and stops on departure', async () => {
+  const { cast } = await import('../src/live/stream.js')
+  for (const reason of ['slow', 'large', 'stale', 'leave']) {
+    const controller = new AbortController()
+    let closed = false
+    let emit!: (value: unknown) => void
+    let written = 0
+    let failed = 0
+    cast({
+      once: <T>() => new Promise<T>(resolve => { emit = value => resolve(value as T) }),
+      send: async <T>() => ({} as T),
+      close: () => { closed = true },
+    }, () => () => { written++ }, controller.signal, () => { failed++; controller.abort() })
+    const data = Buffer.from([255, 216, 255, 192, 0, 11, 8, 4, 56, 7, 128, 1, 1, 0, 0, 255, 217]).toString('base64')
+    const start = Date.now() - 180
+    for (let i = 0; i <= 10 && !closed; i++) {
+      if (reason === 'leave') controller.abort()
+      emit({ data: reason === 'large' ? 'a'.repeat(700001) : data, sessionId: 1,
+        metadata: { timestamp: reason === 'stale' ? 1 : (start + i * 20) / 1000 } })
+      await new Promise<void>(done => setImmediate(done))
+    }
+    assert.equal(closed, reason !== 'slow', reason)
+    controller.abort()
+    assert.equal(failed, reason === 'leave' || reason === 'slow' ? 0 : 1)
+    assert.equal(written, reason === 'slow' ? 11 : 0)
+  }
+})
+
+test('pace ignores sparse paints and modest slowdown, reduces fps before size and recovers in order', async () => {
+  const { Pace } = await import('../src/live/stream.js')
+  const pace = new Pace()
+  let time = 0
+  const feed = (gap: number, count: number, blocked = false) => {
+    for (let i = 0; i < count; i++) pace.sample(time += gap, blocked)
+    return pace.level
+  }
+  assert.equal(feed(1000, 20), 0)
+  assert.equal(feed(100, 16), 0)
+  assert.equal(feed(20, 16), 0)
+  assert.equal(feed(24, 8), 1)
+  assert.equal(feed(48, 9), 2)
+  assert.equal(feed(34, 9, true), 3)
+  assert.equal(feed(96, 9), 4)
+  assert.equal(feed(350, 5), 3)
+  assert.equal(feed(68, 25), 2)
+  assert.equal(feed(34, 25), 1)
+  assert.equal(feed(34, 25), 0)
+})
+
+test('a still browser keeps its session and responds to a health check without new frames', async () => {
+  const { cast } = await import('../src/live/stream.js')
+  const controller = new AbortController()
+  const commands: string[] = []
+  let failed = false
+  cast({
+    once: () => new Promise(() => {}),
+    send: async <T>(method: string) => { commands.push(method); return {} as T },
+    close: () => {},
+  }, () => () => assert.fail('no frames'), controller.signal, () => { failed = true })
+  await new Promise(resolve => setTimeout(resolve, 1100))
+  controller.abort()
+  assert.equal(failed, false)
+  assert.equal(commands[0], 'Page.startScreencast')
+  assert.ok(commands.includes('Browser.getVersion'))
+  assert.ok(!commands.includes('Page.stopScreencast'))
+})
